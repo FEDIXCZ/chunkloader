@@ -6,7 +6,16 @@ server, written in Rust.
 It reimplements the behaviour of [Chunky](https://github.com/pop4959/Chunky) (GPL-3.0). It is fresh
 code, not a port of the Java source. Licensed GPL-3.0-or-later, see `LICENSE`.
 
-Status: builds and passes unit tests. It has not been run on a Pumpkin server yet.
+Status: builds and passes unit tests (82). Tested on a Pumpkin server: the plugin loads and `center`,
+`radius` and `start` generate chunks. Pause, resume after a restart and `trim` have not been tested on a
+server yet.
+
+## Requirements
+
+- A Pumpkin server with plugin API v0.2. Release builds leave it out and refuse the plugin with
+  "built without the `plugin-v0_2` feature". Build the server yourself with
+  `cargo build --release -p pumpkin --features plugin-v0_2`. Plugins built for API v0.1 keep working.
+- The plugin asks for the `fs.read.data` and `fs.write.data` permissions, to save tasks and its config.
 
 ## Commands
 
