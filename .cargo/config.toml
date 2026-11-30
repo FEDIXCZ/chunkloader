@@ -1,0 +1,4 @@
+# Deliberately no `[build] target`: `cargo test` must run on the host.
+# Build the plugin with `cargo wasm` (alias below).
+[alias]
+wasm = "build --release --target wasm32-wasip3"

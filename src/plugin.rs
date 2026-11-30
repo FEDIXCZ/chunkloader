@@ -1,0 +1,61 @@
+//! Plugin entry point.
+
+use pumpkin_plugin_api_v0_2::{
+    Context, Plugin, PluginMetadata, Result,
+    host::permission::{Permission, PermissionDefault, PermissionLevel},
+    permissions::{FS_READ_DATA, FS_WRITE_DATA},
+    register_plugin,
+};
+
+use crate::{commands, task};
+
+struct ChunkLoader;
+
+impl Plugin for ChunkLoader {
+    fn new() -> Self {
+        Self
+    }
+
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            name: "chunkloader".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            authors: Vec::new(),
+            description: "Pre-generates chunks, modelled on the Chunky plugin (GPL-3.0-or-later)"
+                .into(),
+            dependencies: Vec::new(),
+            permissions: vec![FS_READ_DATA.into(), FS_WRITE_DATA.into()],
+        }
+    }
+
+    async fn on_load(&self, context: Context) -> Result<()> {
+        context.register_permission(&Permission {
+            node: commands::PERMISSION.into(),
+            description: "Use the /chunkloader command".into(),
+            default: PermissionDefault::Op(PermissionLevel::Two),
+            children: Vec::new(),
+        })?;
+        context.register_command(commands::build(), commands::PERMISSION);
+
+        task::init();
+        task::reload_config();
+        let loaded = task::load_saved();
+        if loaded > 0 {
+            if task::config().continue_on_restart {
+                tracing::info!("[ChunkLoader] Resumed {loaded} saved task(s).");
+            } else {
+                tracing::info!(
+                    "[ChunkLoader] Loaded {loaded} saved task(s). Use /chunkloader continue to resume them."
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn on_unload(&self, _context: Context) -> Result<()> {
+        task::shutdown();
+        Ok(())
+    }
+}
+
+register_plugin!(ChunkLoader);
