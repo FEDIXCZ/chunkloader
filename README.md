@@ -7,8 +7,8 @@ It reimplements the behaviour of [Chunky](https://github.com/pop4959/Chunky) (GP
 code, not a port of the Java source. Licensed GPL-3.0-or-later, see `LICENSE`.
 
 Status: plugin scheduler regressions pass (92 tests). The disposable-world server regression below
-passed on Windows against the patched server (2 chunks kept, 7 deleted, same after restart). Linux
-builds and player/operator permissions with a real client are not yet checked.
+passed against the patched server on Windows and on Linux (Ubuntu, x86_64): 2 chunks kept, 7
+deleted, same after restart. Player/operator permissions with a real client are not yet checked.
 
 ## Requirements
 
@@ -171,6 +171,25 @@ pwsh -File scripts/build-compatible.ps1      # matching patched server and WASM 
 
 Windows PowerShell 5.1 also works when PowerShell 7 is not installed:
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-compatible.ps1`.
+
+### Reproducible WASM
+
+The release WASM is built on Linux (x86_64) with Rust 1.100.1 and the default layout, where the
+script clones Pumpkin into `.build/Pumpkin` inside the checkout:
+
+```
+rustup toolchain install 1.100.1 && rustup override set 1.100.1
+rustup target add wasm32-wasip3
+git clone https://github.com/FEDIXCZ/chunkloader && cd chunkloader && git checkout <commit>
+pwsh -File scripts/build-compatible.ps1
+sha256sum dist/chunkloader.wasm
+```
+
+The script maps machine-specific source paths (Cargo home, toolchain, checkout, Pumpkin) to fixed
+names, so the checkout location and target directory do not change the output. Builds from
+different absolute paths and fresh target directories gave the same SHA256. Two things still change
+the bytes: a `-PumpkinSource` outside the checkout, and building on Windows, where Cargo embeds
+`\` separators in panic locations. Compare Linux builds with Linux builds.
 
 Output: `dist/chunkloader.wasm`, `dist/pumpkin.exe` (`dist/pumpkin` on Unix) and
 `dist/build-info.json` with source and artifact hashes. Install the plugin in `plugins/` and run the matching server after graceful shutdown.

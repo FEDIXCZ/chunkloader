@@ -89,8 +89,33 @@ Push-Location $repoRoot
 try {
     $env:CARGO_TARGET_DIR = $TargetDirectory
     Invoke-Checked 'cargo' @('test', '--locked', '--lib')
-    # This local SDK override changes Cargo.lock's source, so restore its original bytes below.
-    Invoke-Checked 'cargo' @('--config', $patchConfig, 'build', '--release', '--target', 'wasm32-wasip3', '--lib', '--example', 'trim_fixture')
+    # Panic messages embed source paths. Map machine-specific roots to fixed names so the WASM
+    # does not depend on the user's home, checkout location or toolchain install folder.
+    $sysroot = ((& rustc --print sysroot) -join '').Trim()
+    $rustcHash = ((@(& rustc -vV) | Where-Object { $_ -like 'commit-hash:*' }) -join '') -replace '^commit-hash:\s*', ''
+    $rustcHash = $rustcHash.Trim()
+    if (!$rustcHash) { $rustcHash = 'unknown' }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    $remaps = @(
+        "--remap-path-prefix=$cargoHome=/cargo",
+        "--remap-path-prefix=$(Join-Path $sysroot 'lib/rustlib/src/rust')=/rustc/$rustcHash",
+        "--remap-path-prefix=$PumpkinSource=/pumpkin",
+        "--remap-path-prefix=$repoRoot=/chunkloader"
+    )
+    # Cargo passes paths inside the workspace as relative ones, e.g. the default .build/Pumpkin.
+    $rootPrefix = $repoRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if ($PumpkinSource.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        $remaps += "--remap-path-prefix=$($PumpkinSource.Substring($rootPrefix.Length))=/pumpkin"
+    }
+    $savedEncodedFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    # Unit separator lets paths contain spaces; only the WASM build gets these flags.
+    $env:CARGO_ENCODED_RUSTFLAGS = $remaps -join [char]0x1f
+    try {
+        # This local SDK override changes Cargo.lock's source, so restore its original bytes below.
+        Invoke-Checked 'cargo' @('--config', $patchConfig, 'build', '--release', '--target', 'wasm32-wasip3', '--lib', '--example', 'trim_fixture')
+    } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $savedEncodedFlags
+    }
     if (!$SkipServerBuild) {
         Invoke-Checked 'cargo' @('build', '--locked', '--manifest-path', (Join-Path $PumpkinSource 'Cargo.toml'), '--release', '-p', 'pumpkin', '--features', 'plugin-v0_2')
     }
