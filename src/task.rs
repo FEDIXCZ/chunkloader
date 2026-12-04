@@ -6,7 +6,7 @@
 //! batch for a task whose previous batch is still suspended.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -14,8 +14,17 @@ use std::{
     time::Instant,
 };
 
+#[cfg(all(test, not(target_family = "wasm")))]
+use crate::task_test_support::{
+    InhabitedTrimResult, Server, TextComponent, World, fs, scheduler, uuid::Uuid,
+};
 use futures_util::future::join_all;
-use pumpkin_plugin_api_v0_2::{Server, TextComponent, World, scheduler, uuid::Uuid};
+#[cfg(target_family = "wasm")]
+use pumpkin_plugin_api_v0_2::{
+    InhabitedTrimResult, Server, TextComponent, World, scheduler, uuid::Uuid,
+};
+#[cfg(any(not(test), target_family = "wasm"))]
+use std::fs;
 
 use crate::{
     config::Config,
@@ -51,6 +60,8 @@ pub enum Action {
 pub struct Task {
     spec: TaskSpec,
     iter: ChunkIterator,
+    /// A failed generation batch suffix, replayed before advancing the iterator again.
+    replay: VecDeque<(i32, i32)>,
     progress: Progress,
     keep_poly: Option<Poly>,
     bucket: TokenBucket,
@@ -143,8 +154,8 @@ fn apply_config(st: &mut State, cfg: Config) {
 /// Writes `<path>.tmp` and renames it over `path`, so a crash never leaves half a file.
 fn write_atomic(path: &str, contents: &str) -> std::io::Result<()> {
     let tmp = format!("{path}.tmp");
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)
+    fs::write(&tmp, contents)?;
+    fs::rename(&tmp, path)
 }
 
 fn write_config(cfg: &Config) {
@@ -156,7 +167,7 @@ fn write_config(cfg: &Config) {
 /// Reads `data/config.json`. A missing file is created with the defaults. Returns a warning for
 /// unusable content.
 pub fn reload_config() -> Option<String> {
-    let (cfg, warning) = match std::fs::read_to_string(CONFIG_FILE) {
+    let (cfg, warning) = match fs::read_to_string(CONFIG_FILE) {
         Ok(text) => Config::parse(&text),
         Err(_) => {
             write_config(&Config::DEFAULT);
@@ -233,12 +244,12 @@ pub fn init() {
 pub fn read_csv(name: &str) -> Result<Vec<(i32, i32)>, String> {
     validate_csv_name(name)?;
     let path = csv_path(name);
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
     parse_csv(&text).map_err(|e| format!("{path}: {e}"))
 }
 
 fn read_saved() -> Vec<TaskSpec> {
-    match std::fs::read_to_string(SAVE_FILE) {
+    match fs::read_to_string(SAVE_FILE) {
         Ok(text) => decode_tasks(&text).unwrap_or_else(|e| {
             tracing::warn!("[ChunkLoader] ignoring unreadable {SAVE_FILE}: {e}");
             Vec::new()
@@ -249,7 +260,7 @@ fn read_saved() -> Vec<TaskSpec> {
 
 fn write_saved(specs: &[TaskSpec]) {
     if specs.is_empty() {
-        let _ = std::fs::remove_file(SAVE_FILE);
+        let _ = fs::remove_file(SAVE_FILE);
         return;
     }
     if let Err(e) = write_atomic(SAVE_FILE, &encode_tasks(specs)) {
@@ -380,6 +391,7 @@ fn task_from(
     Task {
         progress: Progress::new(total, processed, t),
         iter,
+        replay: VecDeque::new(),
         keep_poly,
         bucket: TokenBucket::new(rate, t),
         starter,
@@ -521,7 +533,9 @@ pub fn resume(world: Option<&str>, starter: Starter) -> (usize, Vec<String>) {
                         _ => "csv list not reloaded".to_string(),
                     };
                     tracing::warn!("[ChunkLoader] not resuming {name}: {why}");
-                    refused.push(format!("[ChunkLoader] Task for {name} stays paused: {why}."));
+                    refused.push(format!(
+                        "[ChunkLoader] Task for {name} stays paused: {why}."
+                    ));
                     task.held = Some(why);
                     continue;
                 }
@@ -707,14 +721,22 @@ async fn step(server: &Server, name: &str) {
             if task.retry_cursor == 0 && t < task.next_retry {
                 return; // wait for the next round
             }
-            let end = (task.retry_cursor + batch_size).min(task.retry.len());
-            (task.retry[task.retry_cursor..end].to_vec(), true)
+            let granted = task.bucket.grant(t, batch_size);
+            if granted == 0 {
+                return;
+            }
+            let end = (task.retry_cursor + granted).min(task.retry.len());
+            let batch = task.retry[task.retry_cursor..end].to_vec();
+            task.bucket.take(batch.len());
+            (batch, true)
         } else {
             let granted = task.bucket.grant(t, batch_size);
             if granted == 0 {
                 return; // rate limited, try again next tick
             }
-            let batch: Vec<(i32, i32)> = task.iter.by_ref().take(granted).collect();
+            let replayed = granted.min(task.replay.len());
+            let mut batch: Vec<(i32, i32)> = task.replay.drain(..replayed).collect();
+            batch.extend(task.iter.by_ref().take(granted - replayed));
             task.bucket.take(batch.len());
             (batch, false)
         };
@@ -739,14 +761,13 @@ async fn step(server: &Server, name: &str) {
 
     let (mut deleted, mut skipped) = (0u64, 0u64);
     let mut again: Vec<(i32, i32)> = Vec::new();
+    let mut completed = batch.len();
     if !batch.is_empty() {
         let outcomes = if retrying {
             Some(
-                join_all(
-                    batch
-                        .iter()
-                        .map(|&(x, z)| retry_chunk(&world, &cancel, x, z)),
-                )
+                join_all(batch.iter().map(|&(x, z)| {
+                    retry_chunk(&world, &cancel, trim.as_ref().map(|(spec, _)| spec), x, z)
+                }))
                 .await,
             )
         } else if let Some((spec, poly)) = &trim {
@@ -759,12 +780,13 @@ async fn step(server: &Server, name: &str) {
                 .await,
             )
         } else {
-            join_all(
+            let results = join_all(
                 batch
                     .iter()
                     .map(|&(x, z)| generate(&world, &cancel, only_existing, force_load, x, z)),
             )
             .await;
+            completed = results.iter().position(|ok| !ok).unwrap_or(batch.len());
             None
         };
         for (o, &chunk) in outcomes.into_iter().flatten().zip(&batch) {
@@ -789,8 +811,8 @@ async fn step(server: &Server, name: &str) {
         task.busy = false;
         task.deleted += deleted;
         task.skipped += skipped;
-        if let Some(&last) = batch.last() {
-            task.current = last;
+        if let Some(&current) = batch.get(completed).or_else(|| batch.last()) {
+            task.current = current;
         }
         let t = now();
         let starter = task.starter;
@@ -809,9 +831,20 @@ async fn step(server: &Server, name: &str) {
             }
         } else {
             task.retry.extend(again);
-            let processed = task.progress.processed() + batch.len() as u64;
+            let processed = task.progress.processed() + completed as u64;
             task.progress.record(t, processed);
-            if batch.is_empty() || processed >= task.progress.total() {
+            if completed < batch.len() {
+                // Later concurrent loads may have succeeded, but only the contiguous prefix is
+                // safe to persist. Replaying the suffix also preserves the original CSV list.
+                for &chunk in batch[completed..].iter().rev() {
+                    task.replay.push_front(chunk);
+                }
+                task.paused = true;
+                notice = Some(format!(
+                    "[ChunkLoader] Task paused for {name}: could not load chunk {}, {}. Progress is saved. Use /chunkloader continue to retry.",
+                    task.current.0, task.current.1
+                ));
+            } else if batch.is_empty() || processed >= task.progress.total() {
                 if is_trim && !task.retry.is_empty() {
                     task.retrying = true;
                     task.retry_cursor = 0;
@@ -847,6 +880,7 @@ async fn step(server: &Server, name: &str) {
             save(&st);
             (Some(line), None, starter)
         } else if notice.is_some() {
+            stop_pump_if_idle(&mut st);
             save(&st);
             (notice, None, starter)
         } else {
@@ -890,18 +924,19 @@ async fn generate(
     force_load: bool,
     x: i32,
     z: i32,
-) {
+) -> bool {
     if cancel.load(Ordering::Relaxed) {
-        return;
+        return false;
     }
     let generated = world.is_chunk_generated(x, z).await;
     if only_existing || (force_load && generated) {
         if generated {
-            drop(world.load_chunk(x, z, false).await);
+            return world.load_chunk(x, z, false).await.is_some();
         }
     } else if !generated {
-        drop(world.load_chunk(x, z, true).await);
+        return world.load_chunk(x, z, true).await.is_some();
     }
+    true
 }
 
 /// Deletes the chunk and sorts the result. A refused delete of a loaded chunk is retried later.
@@ -919,10 +954,31 @@ async fn delete_chunk(world: &World, cancel: &AtomicBool, x: i32, z: i32) -> Out
     }
 }
 
-/// Deletes one chunk if it is in the delete set. Loaded chunks cannot be deleted and go on the
-/// retry list. With an inhabited limit the chunk is read first, which loads it, so the delete
-/// right after usually fails and the chunk is retried once the host unloads it. Only chunks
-/// that passed the filter reach the retry list.
+/// Asks the host to compare inhabited time and delete under the same exclusion used by
+/// chunk loading and saving. A loaded chunk is retried and checked again on every attempt.
+async fn delete_if_inhabited(
+    world: &World,
+    cancel: &AtomicBool,
+    maximum: i64,
+    x: i32,
+    z: i32,
+) -> Outcome {
+    let Ok(maximum) = u64::try_from(maximum) else {
+        return Outcome::Untouched;
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Outcome::Retry;
+    }
+    match world.delete_chunk_if_inhabited(x, z, maximum).await {
+        InhabitedTrimResult::Deleted => Outcome::Deleted,
+        InhabitedTrimResult::Loaded => Outcome::Retry,
+        InhabitedTrimResult::AboveLimit | InhabitedTrimResult::Missing => Outcome::Untouched,
+        InhabitedTrimResult::Failed => Outcome::Skipped,
+    }
+}
+
+/// Deletes a selected chunk. Inhabited filtering belongs to the host's atomic operation;
+/// reading a weak chunk handle before a separate delete cannot enforce that limit safely.
 async fn trim_chunk(
     world: &World,
     cancel: &AtomicBool,
@@ -934,30 +990,8 @@ async fn trim_chunk(
     if cancel.load(Ordering::Relaxed) || !spec.selects(poly, x, z) {
         return Outcome::Untouched;
     }
-    if !world.is_chunk_generated(x, z).await {
-        return Outcome::Untouched;
-    }
-    let loaded = world.is_chunk_loaded(x, z);
-    if spec.inhabited_max.is_some() {
-        let Some(chunk) = world.load_chunk(x, z, false).await else {
-            return Outcome::Untouched;
-        };
-        let inhabited = chunk.get_inhabited_time();
-        drop(chunk);
-        if !spec.passes_inhabited(inhabited) {
-            return Outcome::Untouched;
-        }
-    }
-    if loaded {
-        return Outcome::Retry;
-    }
-    delete_chunk(world, cancel, x, z).await
-}
-
-/// One retry of a chunk that was wanted but loaded. The inhabited filter is not read again.
-async fn retry_chunk(world: &World, cancel: &AtomicBool, x: i32, z: i32) -> Outcome {
-    if cancel.load(Ordering::Relaxed) {
-        return Outcome::Retry;
+    if let Some(maximum) = spec.inhabited_max {
+        return delete_if_inhabited(world, cancel, maximum, x, z).await;
     }
     if !world.is_chunk_generated(x, z).await {
         return Outcome::Untouched;
@@ -967,3 +1001,30 @@ async fn retry_chunk(world: &World, cancel: &AtomicBool, x: i32, z: i32) -> Outc
     }
     delete_chunk(world, cancel, x, z).await
 }
+
+/// Retries a selected chunk, applying the inhabited limit to its current persisted data.
+async fn retry_chunk(
+    world: &World,
+    cancel: &AtomicBool,
+    spec: Option<&TrimSpec>,
+    x: i32,
+    z: i32,
+) -> Outcome {
+    if cancel.load(Ordering::Relaxed) {
+        return Outcome::Retry;
+    }
+    if let Some(maximum) = spec.and_then(|spec| spec.inhabited_max) {
+        return delete_if_inhabited(world, cancel, maximum, x, z).await;
+    }
+    if !world.is_chunk_generated(x, z).await {
+        return Outcome::Untouched;
+    }
+    if world.is_chunk_loaded(x, z) {
+        return Outcome::Retry;
+    }
+    delete_chunk(world, cancel, x, z).await
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "task_tests.rs"]
+mod tests;

@@ -1,0 +1,1146 @@
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 97db396..005287d 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -2447,6 +2447,7 @@ impl World {
+             .for_each(|pos| {
+                 if let Some(chunk) = loaded_chunks.get(pos) {
+                     chunk.inhabited_time.fetch_add(1, Relaxed);
++                    chunk.mark_dirty(true);
+                 }
+             });
+     }
+diff --git a/crates/pumpkin-plugin-api-v0_2/src/lib.rs b/crates/pumpkin-plugin-api-v0_2/src/lib.rs
+index 7991c12..3248d76 100644
+--- a/crates/pumpkin-plugin-api-v0_2/src/lib.rs
++++ b/crates/pumpkin-plugin-api-v0_2/src/lib.rs
+@@ -138,8 +138,9 @@ pub use wit::pumpkin::plugin::player::{
+ pub use wit::pumpkin::plugin::scoreboard::{CollisionRule, NametagVisibility, TeamSettings};
+ pub use wit::pumpkin::plugin::server::Dimension;
+ pub use wit::pumpkin::plugin::world::{
+-    Block, BlockDirection, BlockState, BlockStateInfo, Flammable, LivingEntity, Mob, PathNodeType,
+-    RayTraceBlockResult, RayTraceEntityResult, RaycastResult, World, WorldBorder,
++    Block, BlockDirection, BlockState, BlockStateInfo, Flammable, InhabitedTrimResult,
++    LivingEntity, Mob, PathNodeType, RayTraceBlockResult, RayTraceEntityResult, RaycastResult,
++    World, WorldBorder,
+ };
+ pub use worldgen::{ChunkGenerator, GeneratorManager, register_chunk_generator};
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/world.wit b/crates/pumpkin-plugin-wit/v0.2/world.wit
+index 57c7579..2fdf8d2 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/world.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/world.wit
+@@ -882,6 +882,15 @@ interface %world {
+         east,
+     }
+ 
++    enum inhabited-trim-result {
++        deleted,
++        /// Terrain, entities, or their I/O are active. A later call can retry.
++        loaded,
++        above-limit,
++        missing,
++        failed,
++    }
++
+     /// Represents a Minecraft world (dimension).
+     resource %world {
+         /// Returns the unique identifier of this world.
+@@ -925,6 +934,12 @@ interface %world {
+         /// Returns `false` if the chunk is currently loaded or did not exist on disk.
+         delete-chunk: async func(x: s32, z: s32) -> bool;
+ 
++        /// Deletes unloaded terrain and its entities when the saved inhabited time is at most
++        /// max-ticks. The check and deletion exclude loads and saves at these coordinates.
++        /// Terrain and entities are separate files and follow the storage format's usual
++        /// flush and crash-recovery semantics.
++        delete-chunk-if-inhabited: async func(x: s32, z: s32, max-ticks: u64) -> inhabited-trim-result;
++
+         /// Returns whether the chunk at the specified chunk coordinates is marked as force-loaded.
+         is-chunk-force-loaded: func(x: s32, z: s32) -> bool;
+ 
+diff --git a/crates/pumpkin-wasm-host-v0_2/src/world.rs b/crates/pumpkin-wasm-host-v0_2/src/world.rs
+index cc8c93b..13518b3 100644
+--- a/crates/pumpkin-wasm-host-v0_2/src/world.rs
++++ b/crates/pumpkin-wasm-host-v0_2/src/world.rs
+@@ -1722,6 +1722,28 @@ impl pumpkin::plugin::world::HostWorldWithStore<PluginHostState> for HasSelf<Plu
+         Ok(world.level.delete_chunk(pos).await)
+     }
+ 
++    async fn delete_chunk_if_inhabited(
++        accessor: &Accessor<PluginHostState, Self>,
++        world: Resource<World>,
++        x: i32,
++        z: i32,
++        max_ticks: u64,
++    ) -> wasmtime::Result<crate::pumpkin::plugin::world::InhabitedTrimResult> {
++        use crate::pumpkin::plugin::world::InhabitedTrimResult as WitResult;
++        use pumpkin_world::level::InhabitedTrimResult;
++        let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
++        let pos = pumpkin_util::math::vector2::Vector2::new(x, z);
++        Ok(
++            match world.level.delete_chunk_if_inhabited(pos, max_ticks).await {
++                InhabitedTrimResult::Deleted => WitResult::Deleted,
++                InhabitedTrimResult::Loaded => WitResult::Loaded,
++                InhabitedTrimResult::AboveLimit => WitResult::AboveLimit,
++                InhabitedTrimResult::Missing => WitResult::Missing,
++                InhabitedTrimResult::Failed => WitResult::Failed,
++            },
++        )
++    }
++
+     async fn break_block(
+         accessor: &Accessor<PluginHostState, Self>,
+         world: Resource<World>,
+@@ -2024,12 +2046,24 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
+     }
+ 
+     fn set_inhabited_time(&mut self, chunk: Resource<WitChunk>, time: i64) -> wasmtime::Result<()> {
+-        let chunk_data = loaded_chunk_data(self, &chunk)?;
+-        chunk_data
+-            .inhabited_time
+-            .store(time.max(0) as u64, std::sync::atomic::Ordering::Relaxed);
+-        chunk_data.mark_dirty(true);
+-        Ok(())
++        let (world, handle) = self.get(&chunk)?;
++        let chunk_data = handle
++            .upgrade()
++            .ok_or_else(|| wasmtime::Error::msg("Chunk unloaded"))?;
++        let pos = pumpkin_util::math::vector2::Vector2::new(chunk_data.x, chunk_data.z);
++        world
++            .level
++            .read_chunk_sync(&pos, |current| {
++                if !Arc::ptr_eq(current, &chunk_data) {
++                    return Err(wasmtime::Error::msg("Chunk unloaded"));
++                }
++                current
++                    .inhabited_time
++                    .store(time.max(0) as u64, std::sync::atomic::Ordering::Relaxed);
++                current.mark_dirty(true);
++                Ok(())
++            })
++            .ok_or_else(|| wasmtime::Error::msg("Chunk unloaded"))?
+     }
+ 
+     fn get_block_state_id(
+diff --git a/crates/pumpkin-world/src/chunk/format/anvil.rs b/crates/pumpkin-world/src/chunk/format/anvil.rs
+index 13ab6f1..3bdf1e9 100644
+--- a/crates/pumpkin-world/src/chunk/format/anvil.rs
++++ b/crates/pumpkin-world/src/chunk/format/anvil.rs
+@@ -699,10 +699,9 @@ impl RegionFile for AnvilRegion {
+     }
+ 
+     fn delete_chunk(&mut self, index: usize) -> std::io::Result<bool> {
+-        let was_staged = self.staged.remove(&index).is_some();
+         let location = self.locations[index];
+         if location == 0 {
+-            return Ok(was_staged);
++            return Ok(self.staged.remove(&index).is_some());
+         }
+ 
+         let is_external = self.is_external_stub(location)?;
+@@ -736,6 +735,7 @@ impl RegionFile for AnvilRegion {
+                 .set(sector_offset(location), sector_count(location), false);
+         }
+ 
++        self.staged.remove(&index);
+         Ok(true)
+     }
+ 
+diff --git a/crates/pumpkin-world/src/chunk/format/mod.rs b/crates/pumpkin-world/src/chunk/format/mod.rs
+index 9298a91..cc40ff0 100644
+--- a/crates/pumpkin-world/src/chunk/format/mod.rs
++++ b/crates/pumpkin-world/src/chunk/format/mod.rs
+@@ -244,10 +244,29 @@ where
+ }
+ 
+ impl ChunkData {
+-    #[allow(clippy::too_many_lines)]
+     pub fn internal_from_bytes(
+         chunk_data: &[u8],
+         position: Vector2<i32>,
++    ) -> Result<Self, ChunkParsingError> {
++        Self::parse_terrain(chunk_data, position, false)
++    }
++
++    /// Missing inhabited time has the legacy default of zero. Trimming rejects a present
++    /// value that cannot be read as a nonnegative tick count.
++    pub(crate) fn saved_inhabited_time(
++        chunk_data: &[u8],
++        position: Vector2<i32>,
++    ) -> Result<u64, ChunkParsingError> {
++        Ok(Self::parse_terrain(chunk_data, position, true)?
++            .inhabited_time
++            .into_inner())
++    }
++
++    #[allow(clippy::too_many_lines)]
++    fn parse_terrain(
++        chunk_data: &[u8],
++        position: Vector2<i32>,
++        check_inhabited_time: bool,
+     ) -> Result<Self, ChunkParsingError> {
+         if chunk_data.starts_with(&pump::PUMP_CHUNK_MAGIC) {
+             return Self::internal_from_pump_bytes(chunk_data, position);
+@@ -268,6 +287,16 @@ impl ChunkData {
+         .map_err(|e| ChunkParsingError::ErrorDeserializingChunk(e.to_string()))?;
+ 
+         let root_tag = nbt.root_tag;
++        if check_inhabited_time
++            && root_tag.get("InhabitedTime").is_some()
++            && root_tag
++                .get_long("InhabitedTime")
++                .is_none_or(|ticks| ticks < 0)
++        {
++            return Err(ChunkParsingError::ErrorDeserializingChunk(
++                "Invalid InhabitedTime".into(),
++            ));
++        }
+ 
+         let x_pos = root_tag.get_int("xPos").ok_or_else(|| {
+             ChunkParsingError::ErrorDeserializingChunk("Missing xPos".to_string())
+diff --git a/crates/pumpkin-world/src/chunk/format/pump.rs b/crates/pumpkin-world/src/chunk/format/pump.rs
+index db021a5..bce5808 100644
+--- a/crates/pumpkin-world/src/chunk/format/pump.rs
++++ b/crates/pumpkin-world/src/chunk/format/pump.rs
+@@ -284,11 +284,10 @@ impl RegionFile for PumpFile {
+     }
+ 
+     fn delete_chunk(&mut self, index: usize) -> std::io::Result<bool> {
+-        let was_staged = self.staged.remove(&index).is_some();
+         let offset = self.offsets[index];
+         let len = self.lengths[index];
+         if offset == 0 || len == 0 {
+-            return Ok(was_staged);
++            return Ok(self.staged.remove(&index).is_some());
+         }
+ 
+         self.offsets[index] = 0;
+@@ -309,6 +308,7 @@ impl RegionFile for PumpFile {
+             self.used_sectors.set(offset, sector_count(len), false);
+         }
+ 
++        self.staged.remove(&index);
+         Ok(true)
+     }
+ 
+diff --git a/crates/pumpkin-world/src/chunk/io/file_manager.rs b/crates/pumpkin-world/src/chunk/io/file_manager.rs
+index ef89fba..2874d12 100644
+--- a/crates/pumpkin-world/src/chunk/io/file_manager.rs
++++ b/crates/pumpkin-world/src/chunk/io/file_manager.rs
+@@ -41,6 +41,19 @@ struct RegionState<R> {
+     staged_since: Option<Instant>,
+ }
+ 
++impl<R: RegionFile> RegionState<R> {
++    fn delete_stored(&mut self, index: usize) -> Result<bool, ChunkReadingError> {
++        let deleted = self
++            .file
++            .delete_chunk(index)
++            .map_err(ChunkReadingError::IoError)?;
++        if deleted && self.file.has_staged() {
++            self.staged_since.get_or_insert_with(Instant::now);
++        }
++        Ok(deleted)
++    }
++}
++
+ struct RegionEntry<R, D> {
+     path: PathBuf,
+     region: Vector2<i32>,
+@@ -91,6 +104,13 @@ impl<R: RegionFile, D> RegionEntry<R, D> {
+         self.state.get()
+     }
+ 
++    fn has_pending(&self, index: usize) -> bool {
++        self.pending
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .contains_key(&index)
++    }
++
+     fn has_staged(&self) -> bool {
+         let pending = !self
+             .pending
+@@ -635,12 +655,139 @@ where
+     }
+ }
+ 
++impl<R, Payload> ChunkFileManager<R, crate::chunk::ChunkData>
++where
++    R: RegionFile<Raw = Payload, Encoded = Payload>,
++    Payload: Send + 'static,
++{
++    async fn trim_if_inhabited(
++        &self,
++        entities: &ChunkFileManager<R, crate::chunk::ChunkEntityData>,
++        folder: &LevelFolder,
++        pos: Vector2<i32>,
++        max_ticks: u64,
++    ) -> Result<crate::level::InhabitedTrimResult, ChunkReadingError> {
++        use crate::chunk::{ChunkData, ChunkEntityData};
++        use crate::level::InhabitedTrimResult;
++
++        let region = region_of(pos);
++        let index = region_chunk_index(pos);
++        let name = R::file_name(region);
++        let terrain = self.entry(region, ChunkData::file_path(folder, &name));
++        let _terrain_save = terrain.save_lock.lock().await;
++        // A failed save can leave newer data pending. The scheduler has released the chunk,
++        // but the region is still stale, so preserve the pending write for its normal retry.
++        if terrain.has_pending(index) {
++            return Ok(InhabitedTrimResult::Failed);
++        }
++        terrain.open().await?;
++        let read = terrain.clone();
++        let ticks = run_blocking(move || {
++            let state = read.state().ok_or(ChunkReadingError::RegionIsInvalid)?;
++            let raw = state
++                .read()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .file
++                .read_chunk(index)?;
++            raw.map(|raw| {
++                let bytes = R::decode_chunk(raw)?;
++                ChunkData::saved_inhabited_time(&bytes, pos)
++                    .map_err(ChunkReadingError::ParsingError)
++            })
++            .transpose()
++        })
++        .await
++        .map_err(|err| ChunkReadingError::IoError(std::io::Error::other(err)))??;
++        let Some(ticks) = ticks else {
++            return Ok(InhabitedTrimResult::Missing);
++        };
++        if ticks > max_ticks {
++            return Ok(InhabitedTrimResult::AboveLimit);
++        }
++
++        // All trims acquire terrain before entities. The coordinate lease blocks new reads
++        // and saves there. Region locks also exclude background flushes during rollback.
++        let entities = entities.entry(region, ChunkEntityData::file_path(folder, &name));
++        let _entity_save = entities.save_lock.lock().await;
++        if entities.has_pending(index) {
++            return Ok(InhabitedTrimResult::Failed);
++        }
++        entities.open().await?;
++        let entity_entry = entities.clone();
++        let terrain_entry = terrain.clone();
++        run_blocking(move || {
++            let terrain = terrain_entry
++                .state()
++                .ok_or(ChunkReadingError::RegionIsInvalid)?;
++            let mut terrain = terrain
++                .write()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            let entities = entity_entry
++                .state()
++                .ok_or(ChunkReadingError::RegionIsInvalid)?;
++            let mut entities = entities
++                .write()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            // Keep the stored payload verbatim, including data owned by other plugins.
++            let entity_payload = entities.file.read_chunk(index)?;
++            if entity_payload.is_some() {
++                entities.delete_stored(index)?;
++            }
++            match terrain.delete_stored(index) {
++                Ok(true) => {
++                    terrain_entry.hashes[index].store(0, Ordering::Relaxed);
++                    entity_entry.hashes[index].store(0, Ordering::Relaxed);
++                    Ok(InhabitedTrimResult::Deleted)
++                }
++                failed => {
++                    if let Some(payload) = entity_payload {
++                        entities.file.stage_chunk(index, payload);
++                        entities.staged_since.get_or_insert_with(Instant::now);
++                    }
++                    failed.map(|_| InhabitedTrimResult::Failed)
++                }
++            }
++        })
++        .await
++        .map_err(|err| ChunkReadingError::IoError(std::io::Error::other(err)))?
++    }
++}
++
+ pub enum LevelFileIO<D> {
+     Linear(ChunkFileManager<LinearV2File, D>),
+     Anvil(ChunkFileManager<AnvilRegion, D>),
+     Pump(ChunkFileManager<PumpFile, D>),
+ }
+ 
++impl LevelFileIO<crate::chunk::ChunkData> {
++    pub(crate) async fn trim_if_inhabited(
++        &self,
++        entities: &LevelFileIO<crate::chunk::ChunkEntityData>,
++        folder: &LevelFolder,
++        pos: Vector2<i32>,
++        max_ticks: u64,
++    ) -> Result<crate::level::InhabitedTrimResult, ChunkReadingError> {
++        match (self, entities) {
++            (Self::Linear(world), LevelFileIO::Linear(entities)) => {
++                world
++                    .trim_if_inhabited(entities, folder, pos, max_ticks)
++                    .await
++            }
++            (Self::Anvil(world), LevelFileIO::Anvil(entities)) => {
++                world
++                    .trim_if_inhabited(entities, folder, pos, max_ticks)
++                    .await
++            }
++            (Self::Pump(world), LevelFileIO::Pump(entities)) => {
++                world
++                    .trim_if_inhabited(entities, folder, pos, max_ticks)
++                    .await
++            }
++            _ => Err(ChunkReadingError::RegionIsInvalid),
++        }
++    }
++}
++
+ impl<D> FileIO for LevelFileIO<D>
+ where
+     D: SingleChunkDataSerializer + PathFromLevelFolder,
+@@ -855,6 +1002,119 @@ mod tests {
+         assert!(region.read_chunk(1).unwrap().is_some());
+     }
+ 
++    #[tokio::test]
++    async fn inhabited_trim_rejects_malformed_anvil_time_and_accepts_legacy_default() {
++        use crate::chunk::ChunkData;
++        use crate::level::InhabitedTrimResult;
++        use pumpkin_nbt::{Nbt, compound::NbtCompound, tag::NbtTag};
++
++        let dir = tempfile::TempDir::new().unwrap();
++        let folder = folder(dir.path());
++        let config = AnvilChunkConfig::default();
++        let region = Vector2::new(0, 0);
++        let path = ChunkData::file_path(&folder, &AnvilRegion::file_name(region));
++        let mut file = AnvilRegion::open(&path, region).unwrap();
++        for (x, time) in [Some(NbtTag::Int(100_000)), Some(NbtTag::Long(-1)), None]
++            .into_iter()
++            .enumerate()
++        {
++            let pos = Vector2::new(x as i32, 0);
++            let mut root = NbtCompound::new();
++            root.put_int("xPos", pos.x);
++            root.put_int("yPos", 0);
++            root.put_int("zPos", 0);
++            if let Some(time) = time {
++                root.put("InhabitedTime", time);
++            }
++            file.stage_chunk(
++                region_chunk_index(pos),
++                AnvilRegion::encode_chunk(Nbt::from(root).write(), &config).unwrap(),
++            );
++        }
++        file.flush(true).unwrap();
++        drop(file);
++        let terrain = ChunkFileManager::<AnvilRegion, ChunkData>::new(config.clone());
++        let entities = ChunkFileManager::<AnvilRegion, ChunkEntityData>::new(config);
++        for x in [0, 1] {
++            let pos = Vector2::new(x, 0);
++            assert!(
++                terrain
++                    .trim_if_inhabited(&entities, &folder, pos, u64::MAX)
++                    .await
++                    .is_err()
++            );
++            assert!(terrain.is_chunk_generated(&folder, pos).await);
++        }
++        assert_eq!(
++            terrain
++                .trim_if_inhabited(&entities, &folder, Vector2::new(2, 0), 0)
++                .await
++                .unwrap(),
++            InhabitedTrimResult::Deleted
++        );
++    }
++
++    #[tokio::test]
++    async fn inhabited_trim_excludes_loads_even_if_the_caller_cancels() {
++        use crate::chunk::ChunkData;
++        use crate::level::{InhabitedTrimResult, Level};
++        use pumpkin_config::world::LevelConfig;
++        use pumpkin_data::dimension::Dimension;
++
++        let dir = tempfile::TempDir::new().unwrap();
++        let level = Level::from_root_folder(
++            &LevelConfig::default(),
++            dir.path().to_owned(),
++            0,
++            Dimension::OVERWORLD,
++        );
++        let pos = Vector2::new(0, 0);
++        let chunk = ChunkData::empty_sync(0, 0);
++        chunk.mark_dirty(true);
++        level.write_chunks(vec![(pos, chunk)]).await;
++        let LevelFileIO::Pump(manager) = &*level.chunk_saver else {
++            panic!("expected Pump storage")
++        };
++        let region = region_of(pos);
++        let entry = manager.entry(
++            region,
++            ChunkData::file_path(&level.level_folder, &PumpFile::file_name(region)),
++        );
++        let storage = entry.save_lock.lock().await;
++        let trim = tokio::spawn({
++            let level = level.clone();
++            async move { level.delete_chunk_if_inhabited(pos, 0).await }
++        });
++        // The terrain lookup is stuck behind the actual region lock. Wait until it holds the
++        // coordinate lease, then simulate cancellation of the calling Wasm task.
++        tokio::time::timeout(Duration::from_secs(5), async {
++            while level.chunk_locks.at(pos).try_read().is_some() {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .unwrap();
++        trim.abort();
++        assert_eq!(
++            level.delete_chunk_if_inhabited(pos, 0).await,
++            InhabitedTrimResult::Loaded
++        );
++        let entity_load = level.get_entity_chunk(pos);
++        tokio::pin!(entity_load);
++        let first_poll_pending = std::future::poll_fn(|cx| {
++            std::task::Poll::Ready(std::future::Future::poll(entity_load.as_mut(), cx).is_pending())
++        })
++        .await;
++        assert!(first_poll_pending);
++        assert!(level.get_entity_chunk_sync(&pos).is_none());
++        drop(storage);
++        tokio::time::timeout(Duration::from_secs(5), entity_load)
++            .await
++            .unwrap();
++        assert!(!level.is_chunk_generated(pos).await);
++        level.shutdown().await;
++    }
++
+     #[tokio::test]
+     async fn chunk_generated_and_deleted_across_lifecycle() {
+         let dir = tempfile::TempDir::new().unwrap();
+diff --git a/crates/pumpkin-world/src/chunk_system/chunk_holder.rs b/crates/pumpkin-world/src/chunk_system/chunk_holder.rs
+index 95f61b1..b897a39 100644
+--- a/crates/pumpkin-world/src/chunk_system/chunk_holder.rs
++++ b/crates/pumpkin-world/src/chunk_system/chunk_holder.rs
+@@ -11,6 +11,7 @@ pub struct ChunkHolder {
+     pub dependency_stage: StagedChunkEnum,
+     pub current_stage: StagedChunkEnum,
+     pub chunk: Option<Chunk>,
++    pub(crate) access: Option<super::chunk_locks::ChunkReadLease>,
+     pub occupied: NodeKey,
+     pub occupied_by: EdgeKey,
+     pub public: bool,
+@@ -24,6 +25,7 @@ impl Default for ChunkHolder {
+             dependency_stage: StagedChunkEnum::None,
+             current_stage: StagedChunkEnum::None,
+             chunk: None,
++            access: None,
+             occupied: NodeKey::null(),
+             occupied_by: EdgeKey::null(),
+             public: false,
+diff --git a/crates/pumpkin-world/src/chunk_system/chunk_locks.rs b/crates/pumpkin-world/src/chunk_system/chunk_locks.rs
+new file mode 100644
+index 0000000..c84aff4
+--- /dev/null
++++ b/crates/pumpkin-world/src/chunk_system/chunk_locks.rs
+@@ -0,0 +1,67 @@
++use super::ChunkPos;
++use dashmap::DashMap;
++use rustc_hash::FxBuildHasher;
++use std::sync::Arc;
++use tokio::sync::{OwnedRwLockReadGuard, RwLock};
++
++/// A terrain load keeps its shared lease from disk read through generation, residency and
++/// unload. Entity reads and saves hold shorter leases covering I/O and cache publication.
++#[derive(Clone, Default)]
++pub struct ChunkLocks(Arc<DashMap<ChunkPos, Arc<RwLock<()>>, FxBuildHasher>>);
++
++impl ChunkLocks {
++    pub fn at(&self, pos: ChunkPos) -> ChunkLock {
++        let lock = self.0.entry(pos).or_default().clone();
++        ChunkLock {
++            lock,
++            _cleanup: ReclaimChunkLock {
++                table: self.clone(),
++                pos,
++            },
++        }
++    }
++}
++
++pub struct ChunkLock {
++    // Release our strong reference before checking for reclamation under the map lock.
++    pub lock: Arc<RwLock<()>>,
++    _cleanup: ReclaimChunkLock,
++}
++
++struct ReclaimChunkLock {
++    table: ChunkLocks,
++    pos: ChunkPos,
++}
++
++impl ChunkLock {
++    pub async fn read(self) -> ChunkReadLease {
++        let guard = self.lock.clone().read_owned().await;
++        ChunkReadLease {
++            _guard: guard,
++            _entry: self,
++        }
++    }
++
++    pub fn try_read(self) -> Option<ChunkReadLease> {
++        let guard = self.lock.clone().try_read_owned().ok()?;
++        Some(ChunkReadLease {
++            _guard: guard,
++            _entry: self,
++        })
++    }
++}
++
++impl Drop for ReclaimChunkLock {
++    fn drop(&mut self) {
++        // Acquiring another handle clones the reference while holding the same shard lock.
++        self.table
++            .0
++            .remove_if(&self.pos, |_, lock| Arc::strong_count(lock) == 1);
++    }
++}
++
++pub struct ChunkReadLease {
++    // Drop the permit before the map handle so the final handle can reclaim its entry.
++    _guard: OwnedRwLockReadGuard<()>,
++    _entry: ChunkLock,
++}
+diff --git a/crates/pumpkin-world/src/chunk_system/chunk_state.rs b/crates/pumpkin-world/src/chunk_system/chunk_state.rs
+index 959b114..8e0a602 100644
+--- a/crates/pumpkin-world/src/chunk_system/chunk_state.rs
++++ b/crates/pumpkin-world/src/chunk_system/chunk_state.rs
+@@ -335,7 +335,7 @@ impl Chunk {
+             pending_block_entities: Mutex::new(pending_block_entities),
+             status: proto_chunk.stage.into(),
+             blending_data: proto_chunk.blending_data,
+-            inhabited_time: AtomicU64::new(0),
++            inhabited_time: AtomicU64::new(proto_chunk.inhabited_time),
+             custom_data: Mutex::new(NbtCompound::new()),
+             preserved_tags: Mutex::new(NbtCompound::new()),
+         };
+diff --git a/crates/pumpkin-world/src/chunk_system/mod.rs b/crates/pumpkin-world/src/chunk_system/mod.rs
+index f670ad3..5be9c17 100644
+--- a/crates/pumpkin-world/src/chunk_system/mod.rs
++++ b/crates/pumpkin-world/src/chunk_system/mod.rs
+@@ -21,6 +21,7 @@ pub mod channel;
+ pub mod chunk_holder;
+ pub mod chunk_listener;
+ pub mod chunk_loading;
++pub(crate) mod chunk_locks;
+ pub mod chunk_state;
+ pub mod dag;
+ pub mod generation;
+diff --git a/crates/pumpkin-world/src/chunk_system/schedule.rs b/crates/pumpkin-world/src/chunk_system/schedule.rs
+index 6656cd5..e85ac0d 100644
+--- a/crates/pumpkin-world/src/chunk_system/schedule.rs
++++ b/crates/pumpkin-world/src/chunk_system/schedule.rs
+@@ -18,8 +18,8 @@ use slotmap::Key;
+ use std::cmp::{Ordering, max};
+ use std::collections::{BinaryHeap, HashMap};
+ use std::mem::swap;
++use std::sync::Arc;
+ use std::sync::atomic::Ordering::Relaxed;
+-use std::sync::{Arc, Mutex};
+ use std::thread;
+ use std::time::{Duration, Instant};
+ use tracing::{debug, error, info, trace, warn};
+@@ -129,10 +129,7 @@ impl GenerationSchedule {
+ 
+         let (send_write_io, recv_write_io) = tokio::sync::mpsc::channel(500);
+ 
+-        let io_lock = Arc::new((
+-            Mutex::new(HashMapType::default()),
+-            tokio::sync::Notify::new(),
+-        ));
++        let io_lock = level.io_lock.clone();
+ 
+         for _ in 0..io_read_thread_count {
+             level.chunk_system_tasks.spawn(io_read_work(
+@@ -935,6 +932,7 @@ impl GenerationSchedule {
+         let mut unload_chunks = HashSetType::default();
+         swap(&mut unload_chunks, &mut self.unload_chunks);
+         let mut chunks = Vec::with_capacity(unload_chunks.len());
++        let mut unloading = Vec::new();
+         for pos in unload_chunks {
+             let Some(mut holder) = self.chunk_map.remove(&pos) else {
+                 continue;
+@@ -969,6 +967,8 @@ impl GenerationSchedule {
+                 holder.public = false;
+             }
+ 
++            // Keep each terrain lease until the writer has registered every queued position.
++            unloading.extend(holder.access.take());
+             if let Some(tmp) = holder.chunk {
+                 match tmp {
+                     Chunk::Level(chunk) => {
+@@ -997,6 +997,7 @@ impl GenerationSchedule {
+             *data.entry(*pos).or_insert(0) += 1;
+         }
+         drop(data);
++        drop(unloading);
+         if let Err(e) = self.io_write.blocking_send(chunks) {
+             error!(
+                 "Failed to send chunks to io write thread during save (may have shut down): {:?}",
+@@ -1100,8 +1101,9 @@ impl GenerationSchedule {
+     #[expect(clippy::too_many_lines)]
+     fn receive_chunk(&mut self, pos: ChunkPos, data: RecvChunk) {
+         match data {
+-            RecvChunk::IO(chunk) => {
++            RecvChunk::IO(chunk, lease) => {
+                 let mut holder = self.chunk_map.remove(&pos).expect("holder exists");
++                holder.access = Some(lease);
+                 if holder.chunk.is_some() {
+                     warn!(
+                         "receive_chunk(IO): holder already has chunk at {:?}; replacing",
+diff --git a/crates/pumpkin-world/src/chunk_system/worker_logic.rs b/crates/pumpkin-world/src/chunk_system/worker_logic.rs
+index 1eada0d..3095a1b 100644
+--- a/crates/pumpkin-world/src/chunk_system/worker_logic.rs
++++ b/crates/pumpkin-world/src/chunk_system/worker_logic.rs
+@@ -14,8 +14,8 @@ use std::sync::atomic::Ordering::Relaxed;
+ use std::time::{Duration, Instant};
+ use tracing::{debug, error, warn};
+ 
+-pub enum RecvChunk {
+-    IO(Chunk),
++pub(crate) enum RecvChunk {
++    IO(Chunk, super::chunk_locks::ChunkReadLease),
+     Generation(Cache),
+     GenerationFailure {
+         pos: ChunkPos,
+@@ -89,7 +89,7 @@ fn process_loaded_chunk(chunk: Arc<crate::chunk::ChunkData>, level: &Level) -> C
+     }
+ }
+ 
+-pub async fn io_read_work(
++pub(crate) async fn io_read_work(
+     recv: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<ChunkPos>>>>,
+     send: crossbeam::channel::Sender<(ChunkPos, RecvChunk)>,
+     level: Arc<Level>,
+@@ -106,7 +106,9 @@ pub async fn io_read_work(
+         let Some(batch) = batch else {
+             break;
+         };
++        let mut leases = super::HashMapType::default();
+         for pos in &batch {
++            leases.insert(*pos, level.chunk_locks.at(*pos).read().await);
+             // Lock handling
+             loop {
+                 let notified = lock.1.notified();
+@@ -145,7 +147,10 @@ pub async fn io_read_work(
+                     let level = level.clone();
+                     let result = run_blocking(move || process_loaded_chunk(chunk, &level)).await;
+                     let received = match result {
+-                        Ok(processed) => RecvChunk::IO(processed),
++                        Ok(processed) => RecvChunk::IO(
++                            processed,
++                            leases.remove(&pos).expect("requested position"),
++                        ),
+                         Err(err) => RecvChunk::GenerationFailure {
+                             pos,
+                             stage: StagedChunkEnum::Empty,
+@@ -160,11 +165,14 @@ pub async fn io_read_work(
+                     if send
+                         .send((
+                             pos,
+-                            RecvChunk::IO(Chunk::Proto(Box::new(ProtoChunk::new(
+-                                pos.x,
+-                                pos.y,
+-                                &level.world_gen.load(),
+-                            )))),
++                            RecvChunk::IO(
++                                Chunk::Proto(Box::new(ProtoChunk::new(
++                                    pos.x,
++                                    pos.y,
++                                    &level.world_gen.load(),
++                                ))),
++                                leases.remove(&pos).expect("requested position"),
++                            ),
+                         ))
+                         .is_err()
+                     {
+@@ -268,7 +276,7 @@ pub async fn io_write_work(
+     }
+ }
+ 
+-pub fn run_generation(
++pub(crate) fn run_generation(
+     pos: ChunkPos,
+     mut cache: Cache,
+     stage: StagedChunkEnum,
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk.rs b/crates/pumpkin-world/src/generation/proto_chunk.rs
+index 072ec2d..f6bb4db 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk.rs
+@@ -156,6 +156,7 @@ pub struct ProtoChunk {
+     generation_bottom_y: i8,
+     sea_level: i32,
+     pub stage: StagedChunkEnum,
++    pub(crate) inhabited_time: u64,
+     pub light: ChunkLight,
+     pub blending_data: Option<crate::generation::blender::blending_data::BlendingData>,
+     pub pending_block_entities: Vec<NbtCompound>,
+@@ -278,6 +279,7 @@ impl ProtoChunk {
+                     .map(|_| LightContainer::new_empty(0))
+                     .collect(),
+             },
++            inhabited_time: 0,
+             blending_data: None,
+             pending_block_entities: Vec::new(),
+             pending_structure_entities: Vec::new(),
+@@ -295,6 +297,9 @@ impl ProtoChunk {
+     ) -> Self {
+         let mut proto_chunk = Self::new(chunk_data.x, chunk_data.z, generator);
+ 
++        proto_chunk.inhabited_time = chunk_data
++            .inhabited_time
++            .load(std::sync::atomic::Ordering::Relaxed);
+         proto_chunk.light = chunk_data
+             .light_engine
+             .lock()
+diff --git a/crates/pumpkin-world/src/level.rs b/crates/pumpkin-world/src/level.rs
+index d688e1b..015df79 100644
+--- a/crates/pumpkin-world/src/level.rs
++++ b/crates/pumpkin-world/src/level.rs
+@@ -55,6 +55,15 @@ pub enum LoadedChunkChange {
+     Unloaded(Vector2<i32>),
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum InhabitedTrimResult {
++    Deleted,
++    Loaded,
++    AboveLimit,
++    Missing,
++    Failed,
++}
++
+ pub type ChunkSaver = LevelFileIO<ChunkData>;
+ 
+ pub type EntitySaver = LevelFileIO<ChunkEntityData>;
+@@ -87,6 +96,8 @@ pub struct Level {
+ 
+     chunk_watchers: Arc<DashMap<Vector2<i32>, usize>>,
+ 
++    pub(crate) chunk_locks: crate::chunk_system::chunk_locks::ChunkLocks,
++    pub(crate) io_lock: crate::chunk_system::IOLock,
+     pub chunk_saver: Arc<ChunkSaver>,
+     entity_saver: Arc<EntitySaver>,
+ 
+@@ -312,6 +323,8 @@ impl Level {
+             level_folder,
+             lighting_config: level_config.lighting,
+             light_engine: DynamicLightEngine::new(dim_min_y, dim_min_y + dim_height),
++            chunk_locks: crate::chunk_system::chunk_locks::ChunkLocks::default(),
++            io_lock: Arc::default(),
+             chunk_saver,
+             entity_saver,
+             schedule_tick_counts: AtomicU64::new(0),
+@@ -361,6 +374,18 @@ impl Level {
+     }
+ 
+     pub fn spawn_entity_generation(self: &Arc<Self>, pos: Vector2<i32>) {
++        if let Some(_access) = self.chunk_locks.at(pos).try_read() {
++            self.complete_entity_generation(pos);
++        } else {
++            let level = self.clone();
++            self.spawn_task(async move {
++                let _access = level.chunk_locks.at(pos).read().await;
++                level.complete_entity_generation(pos);
++            });
++        }
++    }
++
++    fn complete_entity_generation(&self, pos: Vector2<i32>) {
+         let arc_chunk = self
+             .loaded_entity_chunks
+             .entry(pos)
+@@ -548,6 +573,7 @@ impl Level {
+             .into_iter()
+             .filter_map(|pos_borrow| {
+                 let pos = pos_borrow.borrow();
++                let access = self.chunk_locks.at(*pos).try_read()?;
+                 let watchers = self.chunk_watchers.entry(*pos);
+                 if matches!(&watchers, Entry::Occupied(entry) if *entry.get() != 0) {
+                     return None;
+@@ -563,7 +589,7 @@ impl Level {
+ 
+                 self.loaded_entity_chunks
+                     .get(pos)
+-                    .map(|chunk| (*pos, chunk.clone()))
++                    .map(|chunk| (*pos, chunk.clone(), access))
+             })
+             .collect();
+ 
+@@ -574,9 +600,13 @@ impl Level {
+         let level = self.clone();
+         self.spawn_task(async move {
+             debug!("Writing {} entity chunks to disk", chunks_to_process.len());
+-            level.write_entity_chunks(chunks_to_process.clone()).await;
++            let chunks = chunks_to_process
++                .iter()
++                .map(|(pos, chunk, _)| (*pos, chunk.clone()))
++                .collect();
++            level.write_entity_chunks(chunks).await;
+ 
+-            for (pos, saved_chunk) in chunks_to_process {
++            for (pos, saved_chunk, _access) in chunks_to_process {
+                 let watchers = level.chunk_watchers.entry(pos);
+                 if matches!(&watchers, Entry::Occupied(entry) if *entry.get() != 0) {
+                     continue;
+@@ -747,6 +777,7 @@ impl Level {
+         if let Some(res) = self.read_chunk_sync(&pos, &f) {
+             return res;
+         }
++        let _access = self.chunk_locks.at(pos).read().await;
+         let chunk = self.fetch_chunk(pos).await;
+         if self.loaded_chunks.insert(pos, chunk.clone()).is_none() {
+             self.loaded_chunk_changes
+@@ -768,6 +799,7 @@ impl Level {
+     /// Deletes an unloaded chunk (and its entity chunk) from disk storage.
+     /// Returns `false` if the chunk is currently loaded or did not exist on disk.
+     pub async fn delete_chunk(&self, pos: Vector2<i32>) -> bool {
++        let _access = self.chunk_locks.at(pos).read().await;
+         if self.is_chunk_loaded(&pos) {
+             return false;
+         }
+@@ -779,6 +811,52 @@ impl Level {
+         chunk_deleted || entity_deleted
+     }
+ 
++    /// Checks the latest saved terrain without promoting it into the generation scheduler.
++    pub async fn delete_chunk_if_inhabited(
++        self: &Arc<Self>,
++        pos: Vector2<i32>,
++        max_ticks: u64,
++    ) -> InhabitedTrimResult {
++        let level = self.clone();
++        // Blocking region jobs can outlive a cancelled plugin call. The tracked task owns the
++        // lease through both deletes and shutdown waits for it before draining entity storage.
++        let Some(task) = self.spawn_task(async move {
++            let entry = level.chunk_locks.at(pos);
++            let Ok(_exclusive) = entry.lock.try_write() else {
++                return InhabitedTrimResult::Loaded;
++            };
++            if level.cancel_token.is_cancelled() {
++                return InhabitedTrimResult::Failed;
++            }
++            if level.is_chunk_loaded(&pos)
++                || level.loaded_entity_chunks.contains_key(&pos)
++                || level.is_chunk_retained(&pos)
++                || level
++                    .io_lock
++                    .0
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner)
++                    .contains_key(&pos)
++            {
++                return InhabitedTrimResult::Loaded;
++            }
++            match level
++                .chunk_saver
++                .trim_if_inhabited(&level.entity_saver, &level.level_folder, pos, max_ticks)
++                .await
++            {
++                Ok(result) => result,
++                Err(err) => {
++                    error!("Failed to trim chunk {pos:?}: {err}");
++                    InhabitedTrimResult::Failed
++                }
++            }
++        }) else {
++            return InhabitedTrimResult::Failed;
++        };
++        task.await.unwrap_or(InhabitedTrimResult::Failed)
++    }
++
+     pub fn loaded_chunk_changes(&self) -> impl Iterator<Item = LoadedChunkChange> + '_ {
+         std::iter::from_fn(|| self.loaded_chunk_changes.pop())
+     }
+@@ -845,6 +923,14 @@ impl Level {
+             let cancel_notifier = level.cancel_token.cancelled();
+ 
+             let fetch_task = async {
++                #[expect(
++                    clippy::collection_is_never_read,
++                    reason = "keeps the read leases alive"
++                )]
++                let mut accesses = Vec::with_capacity(chunks.len());
++                for &pos in &chunks {
++                    accesses.push(level.chunk_locks.at(pos).read().await);
++                }
+                 let to_fetch: Vec<_> = chunks
+                     .iter()
+                     .filter(|pos| {
+@@ -881,7 +967,7 @@ impl Level {
+                                     }
+                                     dashmap::mapref::entry::Entry::Vacant(entry) => {
+                                         entry.insert(vec![tx]);
+-                                        level.spawn_entity_generation(pos);
++                                        level.complete_entity_generation(pos);
+                                     }
+                                 }
+                                 let sender_clone = sender.clone();
+@@ -911,6 +997,7 @@ impl Level {
+             return chunk.clone();
+         }
+ 
++        let _access = self.chunk_locks.at(pos).read().await;
+         match self.load_single_entity_chunk(pos).await {
+             Ok((chunk, _)) => self.cache_entity_chunk(pos, chunk),
+             Err(err) => {
+@@ -924,7 +1011,7 @@ impl Level {
+                     }
+                     dashmap::mapref::entry::Entry::Vacant(entry) => {
+                         entry.insert(vec![tx]);
+-                        self.spawn_entity_generation(pos);
++                        self.complete_entity_generation(pos);
+                     }
+                 }
+                 rx.await.unwrap_or_else(|_| {
+@@ -984,6 +1071,14 @@ impl Level {
+             return;
+         }
+ 
++        #[expect(
++            clippy::collection_is_never_read,
++            reason = "keeps the read leases alive"
++        )]
++        let mut accesses = Vec::with_capacity(chunks_to_write.len());
++        for (pos, _) in &chunks_to_write {
++            accesses.push(self.chunk_locks.at(*pos).read().await);
++        }
+         let chunk_saver = self.chunk_saver.clone();
+         let level_folder = self.level_folder.clone();
+ 
+@@ -1001,6 +1096,14 @@ impl Level {
+             return;
+         }
+ 
++        #[expect(
++            clippy::collection_is_never_read,
++            reason = "keeps the read leases alive"
++        )]
++        let mut accesses = Vec::with_capacity(chunks_to_write.len());
++        for (pos, _) in &chunks_to_write {
++            accesses.push(self.chunk_locks.at(*pos).read().await);
++        }
+         let chunk_saver = self.entity_saver.clone();
+         let level_folder = self.level_folder.clone();
+ 
+@@ -1167,6 +1270,106 @@ mod tests {
+     use pumpkin_nbt::compound::NbtCompound;
+     use tempfile::TempDir;
+ 
++    #[tokio::test]
++    async fn inhabited_trim_rechecks_saved_time_and_preserves_other_chunks() {
++        let folder = TempDir::new().unwrap();
++        let config = LevelConfig::default();
++        let level = Level::from_root_folder(
++            &config,
++            folder.path().to_path_buf(),
++            0,
++            Dimension::OVERWORLD,
++        );
++        let pos = Vector2::new(4, 5);
++        let neighbor = pos.add_raw(1, 0);
++        let chunk = ChunkData::empty_sync(pos.x, pos.y);
++        chunk.inhabited_time.store(3, Ordering::Relaxed);
++        chunk.mark_dirty(true);
++        let kept = ChunkData::empty_sync(neighbor.x, neighbor.y);
++        kept.mark_dirty(true);
++        level
++            .write_chunks(vec![(pos, chunk.clone()), (neighbor, kept)])
++            .await;
++        let entities = Arc::new(ChunkEntityData {
++            x: pos.x,
++            z: pos.y,
++            data: Mutex::new(vec![NbtCompound::new()]),
++            live: AtomicBool::new(false),
++            dirty: AtomicBool::new(true),
++        });
++        level.write_entity_chunks(vec![(pos, entities)]).await;
++        level.loaded_chunks.insert(pos, chunk.clone());
++        assert_eq!(
++            level.delete_chunk_if_inhabited(pos, 3).await,
++            InhabitedTrimResult::Loaded
++        );
++        chunk.inhabited_time.store(4, Ordering::Relaxed);
++        chunk.mark_dirty(true);
++        level.write_chunks(vec![(pos, chunk)]).await;
++        level.loaded_chunks.remove(&pos);
++        assert_eq!(
++            level.delete_chunk_if_inhabited(pos, 3).await,
++            InhabitedTrimResult::AboveLimit
++        );
++        assert!(
++            level
++                .entity_saver
++                .is_chunk_generated(&level.level_folder, pos)
++                .await
++        );
++        assert_eq!(
++            level.delete_chunk_if_inhabited(pos, 4).await,
++            InhabitedTrimResult::Deleted
++        );
++        assert_eq!(
++            level.delete_chunk_if_inhabited(pos, 4).await,
++            InhabitedTrimResult::Missing
++        );
++        level.shutdown().await;
++        let reopened = Level::from_root_folder(
++            &config,
++            folder.path().to_path_buf(),
++            0,
++            Dimension::OVERWORLD,
++        );
++        assert!(!reopened.is_chunk_generated(pos).await);
++        assert!(
++            !reopened
++                .entity_saver
++                .is_chunk_generated(&reopened.level_folder, pos)
++                .await
++        );
++        assert!(reopened.is_chunk_generated(neighbor).await);
++        reopened.shutdown().await;
++    }
++
++    #[tokio::test]
++    async fn inhabited_trim_preserves_terrain_on_unreadable_entity_region() {
++        let folder = TempDir::new().unwrap();
++        let level = Level::from_root_folder(
++            &LevelConfig::default(),
++            folder.path().to_owned(),
++            0,
++            Dimension::OVERWORLD,
++        );
++        let pos = Vector2::new(0, 0);
++        let terrain = ChunkData::empty_sync(0, 0);
++        terrain.mark_dirty(true);
++        level.write_chunks(vec![(pos, terrain)]).await;
++        std::fs::create_dir_all(&level.level_folder.entities_folder).unwrap();
++        std::fs::write(
++            level.level_folder.entities_folder.join("r.0.0.pump"),
++            b"broken header",
++        )
++        .unwrap();
++        assert_eq!(
++            level.delete_chunk_if_inhabited(pos, 0).await,
++            InhabitedTrimResult::Failed
++        );
++        assert!(level.is_chunk_generated(pos).await);
++        level.shutdown().await;
++    }
++
+     #[tokio::test]
+     async fn cleaning_entity_chunk_keeps_it_cached_until_saved() {
+         let folder = TempDir::new().unwrap();

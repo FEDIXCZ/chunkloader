@@ -1,7 +1,8 @@
 //! Chunk pre-generation plugin for Pumpkin, modelled on the behaviour of Chunky.
 //!
 //! The shape, iterator, progress, model, config, limiter, confirm and help modules are pure and build on every target.
-//! The command, task and plugin glue only exists for the wasm component build.
+//! The command and plugin glue only exist for the wasm component build. Scheduler tests use
+//! a host-only SDK boundary to exercise the production task module.
 
 pub mod config;
 pub mod confirm;
@@ -16,5 +17,9 @@ pub mod shape;
 mod commands;
 #[cfg(target_family = "wasm")]
 mod plugin;
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
+#[cfg_attr(all(test, not(target_family = "wasm")), allow(dead_code))]
 mod task;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod task_test_support;

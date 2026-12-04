@@ -1,4 +1,5 @@
 # Deliberately no `[build] target`: `cargo test` must run on the host.
-# Build the plugin with `cargo wasm` (alias below).
+# Build the compatible server/plugin pair with scripts/build-compatible.ps1.
+# The raw alias below requires the patched SDK override described in README.md.
 [alias]
 wasm = "build --release --target wasm32-wasip3"

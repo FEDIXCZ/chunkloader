@@ -6,16 +6,18 @@ server, written in Rust.
 It reimplements the behaviour of [Chunky](https://github.com/pop4959/Chunky) (GPL-3.0). It is fresh
 code, not a port of the Java source. Licensed GPL-3.0-or-later, see `LICENSE`.
 
-Status: builds and passes unit tests (82). Tested on a Pumpkin server: the plugin loads and `center`,
-`radius` and `start` generate chunks. Pause, resume after a restart and `trim` have not been tested on a
-server yet.
+Status: plugin scheduler regressions pass (92 tests). The disposable-world server regression below
+passed on Windows against the patched server (2 chunks kept, 7 deleted, same after restart). Linux
+builds and player/operator permissions with a real client are not yet checked.
 
 ## Requirements
 
-- A Pumpkin server with plugin API v0.2. Release builds leave it out and refuse the plugin with
-  "built without the `plugin-v0_2` feature". Build the server yourself with
-  `cargo build --release -p pumpkin --features plugin-v0_2`. Plugins built for API v0.1 keep working.
-- The plugin asks for the `fs.read.data` and `fs.write.data` permissions, to save tasks and its config.
+This build requires the coordinated Pumpkin patch in `server/pumpkin-atomic-trim.patch`, based on
+`5bc73fbba8a9ea7784c0d9e5636308c1ec4a2b2b`, with `plugin-v0_2` enabled. An unpatched server cannot
+load the new conditional-delete import. This patch is not merged upstream. Build both artifacts
+with `pwsh -File scripts/build-compatible.ps1`; see Build below.
+
+The plugin requests `fs.read.data` and `fs.write.data` to save tasks and configuration.
 
 ## Commands
 
@@ -66,6 +68,9 @@ while the previous one is suspended.
 
 For each chunk the plugin calls `is-chunk-generated`, and only if it is missing `load-chunk(x, z, true)`.
 The returned chunk handle is dropped at once, because the host only gives the plugin a weak reference.
+If a required load returns no chunk, the task pauses with its coordinates and saves only the successful
+prefix. It cannot report completion with that missing chunk. Continue retries the failed position and
+remaining batch before advancing; restart reconstructs the same checkpoint.
 
 Pause takes effect at the next batch boundary. Cancel also stops chunks of a batch already in flight
 that have not started yet.
@@ -116,10 +121,15 @@ it scans a known area:
   above 100000 blocks.
 - `inside`: scans only the selection and deletes every generated chunk in it.
 - `inhabited <ticks>`: only chunks whose inhabited time is at most that many ticks are deleted. The
-  chunk is loaded without generating to read it, the handle is dropped, then it is deleted.
+  patched host reads persisted data without loading and guards the check and deletion against chunk
+  loading and saving. The initial scan and every retry use this operation; read errors prevent deletion.
+  This makes eligibility checking and deletion exclusive against those operations; it is not a
+  power-loss transaction across chunk, entity and point-of-interest storage.
 
-Loaded chunks cannot be deleted. When the scan ends, they (and chunks loaded only to read their inhabited
-time) are retried every 10 s for up to 30 rounds (about 5 minutes) while the host unloads them. Chunks still
+Loaded chunks are deferred. Filtered deletion checks this under the host coordinate guard. Unfiltered
+trim uses the original Pumpkin API, which checks loaded state at entry but does not exclude later loads.
+Deferred chunks are retried every 10 s for up to 30 rounds. Every retry batch spends tokens from the
+same per-task rate limiter; large queues and low limits can make rounds take longer than 10 s. Chunks still
 loaded after that, and chunks the host refuses to delete, are counted as skipped. The retry list is saved with
 the task. In outside mode the kept area gets a margin of 2 to 5 chunks for non-rectangular shapes (circle,
 ellipse, diamond, triangle, pentagon, hexagon, star) so every chunk that overlaps the selected blocks survives;
@@ -142,6 +152,10 @@ written to `tasks.json` in the plugin data folder (`fs.read.data` and `fs.write.
 WASI the folder is the preopened guest path `data`, so the plugin uses `data/tasks.json`) on start, pause, cancel,
 completion, every 5 s while running and on unload. On load they come back paused (or running with `continue_on_restart`); `/chunkloader continue`
 resumes from the saved processed count by skipping that many chunks in the iterator.
+For `concentric` and `spiral`, this walks the skipped positions again: CPU cost grows with saved
+progress and can be noticeable. Row and region patterns skip whole rows or regions; `csv` positions
+its parsed list directly. Totals are recomputed. Restart does not regenerate the successful prefix,
+but it is not guaranteed to be cheap.
 `tasks.json` and `config.json` are written to a `.tmp` file and renamed, so a crash cannot leave a half file. A csv
 task whose file is missing or unreadable at load stays saved and paused. The task saves a length and hash of the
 csv list and refuses to resume (the message says why) if the file changed.
@@ -152,10 +166,42 @@ Needs Rust 1.97+ and the target: `rustup target add wasm32-wasip3`.
 
 ```
 cargo test                                  # host target, pure logic
-cargo wasm                                  # alias for: cargo build --release --target wasm32-wasip3
+pwsh -File scripts/build-compatible.ps1      # matching patched server and WASM plugin
 ```
 
-Output: `target/wasm32-wasip3/release/chunkloader.wasm`. Copy it to the server `plugins` folder.
+Windows PowerShell 5.1 also works when PowerShell 7 is not installed:
+`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-compatible.ps1`.
+
+Output: `dist/chunkloader.wasm`, `dist/pumpkin.exe` (`dist/pumpkin` on Unix) and
+`dist/build-info.json` with source and artifact hashes. Install the plugin in `plugins/` and run the matching server after graceful shutdown.
+`dist/trim_fixture.wasm` is test-only; never install it on a player server.
+
+The script accepts `-PumpkinSource <checkout-at-pinned-base>` and `-TargetDirectory <short-cache-path>`.
+Use a dedicated checkout whose HEAD is exactly the pinned base, leaving the server patch uncommitted
+there. The default creates one under `.build/Pumpkin`. A checkout with the server changes committed
+needs a separate checkout at that base for this helper.
+It applies or checks the bundled server patch and temporarily overrides the SDK path, restoring
+Cargo.lock afterwards. Supplied checkouts can contain other local changes: build-info records the
+normalized tracked diff hash and hashes of untracked server files, so do not treat the base and patch
+hash alone as proof of the complete source tree. Plugin tracked status is recorded before the SDK
+override, alongside untracked file names.
+`-SkipServerBuild` writes plugin artifacts to `dist/plugin-only` by default, marks `server_built=false`,
+and neither copies nor hashes a server. An explicit output directory must contain no server artifact;
+this prevents pairing a new plugin with a stale executable. Build a matching server separately before
+using those plugin artifacts.
+Plain `cargo wasm` against the original upstream SDK cannot compile the new import.
+
+Run the disposable-world regression with Python 3:
+
+```powershell
+python tests/server_integration.py --server dist/pumpkin.exe --plugin dist/chunkloader.wasm --fixture dist/trim_fixture.wasm
+```
+
+This creates a temporary world on loopback port 25603, queues nine loaded chunks, raises one above
+the inhabited limit, pauses and restarts, then releases the chunks. Two protected chunks must survive
+and seven must be deleted, including after a further restart. Console output and JSON results stay
+in that temporary directory. Use `--port` or `--work-root` to override locations. No existing world
+is touched. Player/operator permissions still require a real-client check.
 
 No default `[build] target` is set in `.cargo/config.toml` so `cargo test` runs on the host.
 
@@ -170,4 +216,5 @@ The SDK dependency is `pumpkin-plugin-api-v0_2` as a git dependency pinned to Pu
 - `src/model.rs` selection, task description (generate or trim), save file format
 - `src/config.rs` config parsing, `src/limiter.rs` token bucket, `src/confirm.rs` pending actions,
   `src/help.rs` help paging
-- `src/task.rs`, `src/commands.rs`, `src/plugin.rs` wasm-only glue
+- `src/task.rs` scheduler, tested on the host through `src/task_test_support.rs`
+- `src/commands.rs`, `src/plugin.rs` wasm-only glue
