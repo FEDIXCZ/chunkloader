@@ -34,7 +34,6 @@ struct TrimArgs {
     /// Same meaning as `Kind::Start`.
     depth: u8,
     mode: Mode,
-    inhabited: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -245,16 +244,11 @@ impl CommandHandler for Handler {
                 let sel = task::selection(&key);
                 let mut spec = sel.to_spec(world.clone());
                 let outside = t.mode != Mode::Inside;
-                let inhabited_max = if t.inhabited {
-                    Some(i64::from(int_arg(&args, "ticks")?))
-                } else {
-                    None
-                };
                 // Outside mode keeps a margin around non-rectangular shapes, see `keep_margin`.
                 let margin = TrimSpec::keep_margin(spec.shape);
                 let trim = TrimSpec {
                     outside,
-                    inhabited_max,
+                    inhabited_max: None,
                     keep_shape: spec.shape,
                     keep_center_x: spec.center_x,
                     keep_center_z: spec.center_z,
@@ -295,14 +289,11 @@ impl CommandHandler for Handler {
                 spec.only_existing = false;
                 spec.kind = TaskKind::Trim;
                 spec.trim = Some(trim);
-                let limit = inhabited_max
-                    .map(|n| format!(" with an inhabited time of at most {n} ticks"))
-                    .unwrap_or_default();
                 task::set_pending(&key, Action::Trim(Box::new(spec), starter));
                 say(
                     &sender,
                     format!(
-                        "[ChunkLoader] This will permanently delete {scope} in {world}{limit}. Loaded chunks are retried for a few minutes, then skipped. Run /chunkloader confirm within 30 seconds."
+                        "[ChunkLoader] This will permanently delete {scope} in {world}. Loaded chunks are retried for a few minutes, then skipped. Run /chunkloader confirm within 30 seconds."
                     ),
                 );
             }
@@ -554,28 +545,11 @@ fn optional_world_command(name: &str, make: fn(bool) -> Kind) -> CommandNode {
         .then(word_node("world").execute(Handler(make(true))))
 }
 
-/// Adds `inside|outside` and `inhabited <ticks>` as optional endings after a trim argument.
+/// Adds `inside|outside` as optional endings after a trim argument.
 fn with_trim_tails(node: CommandNode, depth: u8) -> CommandNode {
-    let handler = |mode, inhabited| {
-        Handler(Kind::Trim(TrimArgs {
-            depth,
-            mode,
-            inhabited,
-        }))
-    };
-    let inhabited =
-        |mode| lit("inhabited").then(int_node("ticks", Some(0)).execute(handler(mode, true)));
-    node.then(
-        lit("inside")
-            .execute(handler(Mode::Inside, false))
-            .then(inhabited(Mode::Inside)),
-    )
-    .then(
-        lit("outside")
-            .execute(handler(Mode::Outside, false))
-            .then(inhabited(Mode::Outside)),
-    )
-    .then(inhabited(Mode::Default))
+    let handler = |mode| Handler(Kind::Trim(TrimArgs { depth, mode }));
+    node.then(lit("inside").execute(handler(Mode::Inside)))
+        .then(lit("outside").execute(handler(Mode::Outside)))
 }
 
 fn trim_command() -> CommandNode {
@@ -583,7 +557,6 @@ fn trim_command() -> CommandNode {
         Handler(Kind::Trim(TrimArgs {
             depth,
             mode: Mode::Default,
-            inhabited: false,
         }))
     };
     let radius_z = with_trim_tails(int_node("radiusZ", Some(1)).execute(at(6)), 6);

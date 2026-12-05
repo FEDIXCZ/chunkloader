@@ -49,10 +49,8 @@ pub struct Host {
     pub generated: BTreeSet<(i32, i32)>,
     pub loaded: BTreeSet<(i32, i32)>,
     pub fail_load: BTreeSet<(i32, i32)>,
-    pub fail_trim: BTreeSet<(i32, i32)>,
     pub loads: Vec<(i32, i32, bool)>,
     pub deletes: Vec<(i32, i32)>,
-    pub inhabited: BTreeMap<(i32, i32), u64>,
     pub messages: Vec<String>,
 }
 
@@ -82,31 +80,6 @@ impl World {
         }
         h.generated.remove(&(x, z))
     }
-    pub async fn delete_chunk_if_inhabited(&self, x: i32, z: i32, max: u64) -> InhabitedTrimResult {
-        let mut h = self.0.lock().unwrap();
-        if h.loaded.contains(&(x, z)) {
-            return InhabitedTrimResult::Loaded;
-        }
-        if h.fail_trim.contains(&(x, z)) {
-            return InhabitedTrimResult::Failed;
-        }
-        if !h.generated.contains(&(x, z)) {
-            return InhabitedTrimResult::Missing;
-        }
-        if h.inhabited.get(&(x, z)).copied().unwrap_or(0) > max {
-            return InhabitedTrimResult::AboveLimit;
-        }
-        h.deletes.push((x, z));
-        h.generated.remove(&(x, z));
-        InhabitedTrimResult::Deleted
-    }
-}
-pub enum InhabitedTrimResult {
-    Deleted,
-    Loaded,
-    AboveLimit,
-    Missing,
-    Failed,
 }
 pub struct Chunk;
 

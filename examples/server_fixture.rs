@@ -13,7 +13,8 @@ struct Fixture;
 #[derive(Clone, Copy)]
 enum Action {
     Seed,
-    Raise,
+    Hold,
+    Count,
     Release,
     Report,
 }
@@ -34,26 +35,48 @@ impl CommandHandler for Action {
                 for x in 499..=501 {
                     for z in 499..=501 {
                         world.set_chunk_force_loaded(x, z, true);
-                        let chunk = world
+                        world
                             .load_chunk(x, z, true)
                             .await
                             .ok_or_else(|| fail("Fixture load failed"))?;
-                        chunk.set_inhabited_time(if (x, z) == (499, 499) { 10001 } else { 5 });
                     }
+                }
+                // Controls lie outside the trim region and are not held loaded.
+                for z in 499..=501 {
+                    world
+                        .load_chunk(503, z, true)
+                        .await
+                        .ok_or_else(|| fail("Control load failed"))?;
                 }
                 sender.send_message(TextComponent::text(
                     "TRIM_FIXTURE seeded 9 chunks; held loaded",
                 ));
             }
-            Self::Raise => {
-                let chunk = world
-                    .load_chunk(500, 500, false)
-                    .await
-                    .ok_or_else(|| fail("Fixture chunk disappeared"))?;
-                chunk.set_inhabited_time(10001);
-                sender.send_message(TextComponent::text(
-                    "TRIM_FIXTURE raised 500,500 above 10000 while queued",
-                ));
+            // Force-loading is not saved, so the test holds the 9 chunks again after a restart.
+            Self::Hold => {
+                for x in 499..=501 {
+                    for z in 499..=501 {
+                        world.set_chunk_force_loaded(x, z, true);
+                        world
+                            .load_chunk(x, z, false)
+                            .await
+                            .ok_or_else(|| fail("Held chunk is missing"))?;
+                    }
+                }
+                sender.send_message(TextComponent::text("TRIM_FIXTURE holding 9 chunks"));
+            }
+            Self::Count => {
+                let mut generated = 0;
+                for x in 499..=501 {
+                    for z in 499..=501 {
+                        if world.is_chunk_generated(x, z).await {
+                            generated += 1;
+                        }
+                    }
+                }
+                sender.send_message(TextComponent::text(&format!(
+                    "TRIM_FIXTURE held generated={generated}"
+                )));
             }
             Self::Release => {
                 for x in 499..=501 {
@@ -70,25 +93,25 @@ impl CommandHandler for Action {
                 let mut loaded = 0;
                 for x in 499..=501 {
                     for z in 499..=501 {
-                        let exists = world.is_chunk_generated(x, z).await;
                         if world.is_chunk_loaded(x, z) {
                             loaded += 1;
                         }
-                        if (x, z) == (499, 499) || (x, z) == (500, 500) {
-                            if exists {
-                                preserved += 1;
-                            } else {
-                                unexpected += 1;
-                            }
-                        } else if exists {
+                        if world.is_chunk_generated(x, z).await {
                             unexpected += 1;
                         } else {
                             deleted += 1;
                         }
                     }
                 }
+                for z in 499..=501 {
+                    if world.is_chunk_generated(503, z).await {
+                        preserved += 1;
+                    } else {
+                        unexpected += 1;
+                    }
+                }
                 sender.send_message(TextComponent::text(&format!(
-                    "TRIM_FIXTURE result preserved={preserved} deleted={deleted} unexpected={unexpected} loaded={loaded}"
+                    "TRIM_FIXTURE result deleted={deleted} preserved={preserved} unexpected={unexpected} loaded={loaded}"
                 )));
             }
         }
@@ -115,7 +138,8 @@ impl Plugin for Fixture {
     async fn on_load(&self, context: Context) -> Result<()> {
         let command = Command::new(&["trimfixture".into()], "Disposable-world test fixture")
             .then(CommandNode::literal("seed").execute(Action::Seed))
-            .then(CommandNode::literal("raise").execute(Action::Raise))
+            .then(CommandNode::literal("hold").execute(Action::Hold))
+            .then(CommandNode::literal("count").execute(Action::Count))
             .then(CommandNode::literal("release").execute(Action::Release))
             .then(CommandNode::literal("report").execute(Action::Report));
         context.register_command(command, "minecraft:command.op");

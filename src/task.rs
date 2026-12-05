@@ -15,14 +15,10 @@ use std::{
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
-use crate::task_test_support::{
-    InhabitedTrimResult, Server, TextComponent, World, fs, scheduler, uuid::Uuid,
-};
+use crate::task_test_support::{Server, TextComponent, World, fs, scheduler, uuid::Uuid};
 use futures_util::future::join_all;
 #[cfg(target_family = "wasm")]
-use pumpkin_plugin_api_v0_2::{
-    InhabitedTrimResult, Server, TextComponent, World, scheduler, uuid::Uuid,
-};
+use pumpkin_plugin_api_v0_2::{Server, TextComponent, World, scheduler, uuid::Uuid};
 #[cfg(any(not(test), target_family = "wasm"))]
 use std::fs;
 
@@ -299,6 +295,13 @@ fn load_csv_checked(spec: &TaskSpec, name: &str) -> Result<Vec<(i32, i32)>, Stri
     Ok(list)
 }
 
+/// Shown for a saved trim that carries the removed inhabited filter. Such a task never runs.
+const LEGACY_FILTER_MSG: &str = "This trim was saved with an inhabited filter, which this version no longer supports. Cancel it with /chunkloader cancel <world>.";
+
+fn is_legacy(spec: &TaskSpec) -> bool {
+    spec.trim.as_ref().is_some_and(TrimSpec::has_legacy_filter)
+}
+
 /// Reloads tasks saved by an earlier run. They start paused unless `continue_on_restart` is set.
 /// Tasks are built before the state lock is taken, building an iterator can be slow.
 pub fn load_saved() -> usize {
@@ -312,7 +315,13 @@ pub fn load_saved() -> usize {
         if built.iter().any(|b| b.spec.world == spec.world) {
             continue;
         }
-        let task = if spec.pattern == Pattern::Csv {
+        let task = if spec.trim.as_ref().is_some_and(TrimSpec::has_legacy_filter) {
+            tracing::warn!(
+                "[ChunkLoader] task for {} stays paused and saved: {LEGACY_FILTER_MSG}",
+                spec.world
+            );
+            held_task(spec, LEGACY_FILTER_MSG.to_string(), t, rate)
+        } else if spec.pattern == Pattern::Csv {
             let loaded = match spec.csv.clone() {
                 Some(name) => load_csv_checked(&spec, &name),
                 None => Err("no csv file name saved".to_string()),
@@ -455,6 +464,9 @@ pub fn start(
             spec.world
         ));
     }
+    if spec.trim.as_ref().is_some_and(TrimSpec::has_legacy_filter) {
+        return Err(LEGACY_FILTER_MSG.to_string());
+    }
     if let Some(list) = &csv {
         let (len, hash) = csv_fingerprint(list);
         spec.csv_len = Some(len);
@@ -499,7 +511,7 @@ pub fn resume(world: Option<&str>, starter: Starter) -> (usize, Vec<String>) {
     let held: Vec<(String, TaskSpec)> = state()
         .tasks
         .iter()
-        .filter(|(n, t)| t.paused && t.held.is_some() && selected(world, n))
+        .filter(|(n, t)| t.paused && t.held.is_some() && !is_legacy(&t.spec) && selected(world, n))
         .map(|(n, t)| (n.clone(), t.spec.clone()))
         .collect();
     let mut reloaded: BTreeMap<String, Result<ChunkIterator, String>> = BTreeMap::new();
@@ -517,6 +529,12 @@ pub fn resume(world: Option<&str>, starter: Starter) -> (usize, Vec<String>) {
     let mut refused = Vec::new();
     for (name, task) in &mut st.tasks {
         if !(task.paused && selected(world, name)) {
+            continue;
+        }
+        if is_legacy(&task.spec) {
+            refused.push(format!(
+                "[ChunkLoader] Task for {name} stays paused: {LEGACY_FILTER_MSG}"
+            ));
             continue;
         }
         if task.held.is_some() {
@@ -954,31 +972,7 @@ async fn delete_chunk(world: &World, cancel: &AtomicBool, x: i32, z: i32) -> Out
     }
 }
 
-/// Asks the host to compare inhabited time and delete under the same exclusion used by
-/// chunk loading and saving. A loaded chunk is retried and checked again on every attempt.
-async fn delete_if_inhabited(
-    world: &World,
-    cancel: &AtomicBool,
-    maximum: i64,
-    x: i32,
-    z: i32,
-) -> Outcome {
-    let Ok(maximum) = u64::try_from(maximum) else {
-        return Outcome::Untouched;
-    };
-    if cancel.load(Ordering::Relaxed) {
-        return Outcome::Retry;
-    }
-    match world.delete_chunk_if_inhabited(x, z, maximum).await {
-        InhabitedTrimResult::Deleted => Outcome::Deleted,
-        InhabitedTrimResult::Loaded => Outcome::Retry,
-        InhabitedTrimResult::AboveLimit | InhabitedTrimResult::Missing => Outcome::Untouched,
-        InhabitedTrimResult::Failed => Outcome::Skipped,
-    }
-}
-
-/// Deletes a selected chunk. Inhabited filtering belongs to the host's atomic operation;
-/// reading a weak chunk handle before a separate delete cannot enforce that limit safely.
+/// Deletes a selected chunk. A trim saved with the removed inhabited filter never deletes.
 async fn trim_chunk(
     world: &World,
     cancel: &AtomicBool,
@@ -990,8 +984,8 @@ async fn trim_chunk(
     if cancel.load(Ordering::Relaxed) || !spec.selects(poly, x, z) {
         return Outcome::Untouched;
     }
-    if let Some(maximum) = spec.inhabited_max {
-        return delete_if_inhabited(world, cancel, maximum, x, z).await;
+    if spec.has_legacy_filter() {
+        return Outcome::Untouched;
     }
     if !world.is_chunk_generated(x, z).await {
         return Outcome::Untouched;
@@ -1002,7 +996,7 @@ async fn trim_chunk(
     delete_chunk(world, cancel, x, z).await
 }
 
-/// Retries a selected chunk, applying the inhabited limit to its current persisted data.
+/// Retries a selected chunk. A trim saved with the removed inhabited filter never deletes.
 async fn retry_chunk(
     world: &World,
     cancel: &AtomicBool,
@@ -1013,8 +1007,12 @@ async fn retry_chunk(
     if cancel.load(Ordering::Relaxed) {
         return Outcome::Retry;
     }
-    if let Some(maximum) = spec.and_then(|spec| spec.inhabited_max) {
-        return delete_if_inhabited(world, cancel, maximum, x, z).await;
+    // Only trim tasks queue retries. Without its trim spec (a damaged save) nothing is deleted.
+    let Some(spec) = spec else {
+        return Outcome::Untouched;
+    };
+    if spec.has_legacy_filter() {
+        return Outcome::Retry;
     }
     if !world.is_chunk_generated(x, z).await {
         return Outcome::Untouched;

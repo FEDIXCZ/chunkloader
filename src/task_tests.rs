@@ -48,92 +48,69 @@ fn trim(max: Option<i64>) -> TrimSpec {
 }
 
 #[test]
-fn inhabited_trim_never_loads_chunk_and_rechecks_after_loaded_retry() {
+fn trim_retries_loaded_chunk_and_deletes_it_once_unloaded() {
     let _guard = setup();
+    let mut s = spec();
+    s.radius_x = 0;
+    s.kind = TaskKind::Trim;
+    s.trim = Some(trim(None));
+    state()
+        .tasks
+        .insert("world".into(), new_task(s, None, false, now(), None, 0));
     let server = server();
-    let cancel = AtomicBool::new(false);
     {
         let mut host = server.0.0.lock().unwrap();
         host.generated.insert((0, 0));
         host.loaded.insert((0, 0));
-        host.inhabited.insert((0, 0), 0);
-    }
-    let result = trim_chunk(&server.0, &cancel, &trim(Some(10)), None, 0, 0)
-        .now_or_never()
-        .unwrap();
-    assert!(matches!(result, Outcome::Retry));
-    assert!(
-        server.0.0.lock().unwrap().loads.is_empty(),
-        "inhabited inspection must not load a chunk"
-    );
-    let mut s = spec();
-    s.kind = TaskKind::Trim;
-    s.trim = Some(trim(Some(10)));
-    s.processed = 3;
-    s.retry = vec![(0, 0)];
-    let mut task = new_task(s, None, false, now(), None, 0);
-    task.next_retry = 0.0;
-    state().tasks.insert("world".into(), task);
-    {
-        let mut host = server.0.0.lock().unwrap();
-        host.loaded.clear();
-        host.inhabited.insert((0, 0), 11);
     }
     tick(&server);
-    let host = server.0.0.lock().unwrap();
-    assert!(host.generated.contains(&(0, 0)));
-    assert!(
-        host.deletes.is_empty(),
-        "retry must retain a chunk that now exceeds inhabited limit"
-    );
+    {
+        let host = server.0.0.lock().unwrap();
+        assert!(host.deletes.is_empty());
+        assert!(host.generated.contains(&(0, 0)));
+    }
+    assert_eq!(state().tasks["world"].pending(), 1);
+    server.0.0.lock().unwrap().loaded.clear();
+    state().tasks.get_mut("world").unwrap().next_retry = 0.0;
+    tick(&server);
+    assert_eq!(server.0.0.lock().unwrap().deletes, vec![(0, 0)]);
+    assert!(!has_task("world"));
+}
+
+fn legacy_file() -> TaskSpec {
+    let mut s = spec();
+    s.kind = TaskKind::Trim;
+    s.pattern = Pattern::Region;
+    s.trim = Some(trim(Some(600)));
+    s
 }
 
 #[test]
-fn inhabited_trim_retains_above_limit_and_deletes_at_limit_without_loading() {
+fn saved_trim_with_inhabited_filter_never_deletes_and_can_be_cancelled() {
     let _guard = setup();
+    write_saved(&[legacy_file()]);
+    assert!(read_saved()[0].trim.unwrap().has_legacy_filter());
+    state().config.continue_on_restart = true;
+    assert_eq!(load_saved(), 1);
     let server = server();
-    let cancel = AtomicBool::new(false);
     {
         let mut host = server.0.0.lock().unwrap();
-        host.generated.extend([(0, 0), (1, 0)]);
-        host.inhabited.insert((0, 0), 11);
-        host.inhabited.insert((1, 0), 10);
+        host.generated.extend([(-1, 0), (0, 0), (1, 0)]);
     }
-    let above = trim_chunk(&server.0, &cancel, &trim(Some(10)), None, 0, 0)
-        .now_or_never()
-        .unwrap();
-    let at = trim_chunk(&server.0, &cancel, &trim(Some(10)), None, 1, 0)
-        .now_or_never()
-        .unwrap();
-    assert!(matches!(above, Outcome::Untouched));
-    assert!(matches!(at, Outcome::Deleted));
-    let host = server.0.0.lock().unwrap();
-    assert!(host.loads.is_empty());
-    assert_eq!(host.deletes, vec![(1, 0)]);
-}
-
-#[test]
-fn inhabited_trim_failure_or_invalid_limit_never_falls_back_to_unconditional_delete() {
-    let _guard = setup();
-    let server = server();
-    let cancel = AtomicBool::new(false);
-    {
-        let mut host = server.0.0.lock().unwrap();
-        host.generated.insert((0, 0));
-        host.fail_trim.insert((0, 0));
-    }
-    let failed = trim_chunk(&server.0, &cancel, &trim(Some(10)), None, 0, 0)
-        .now_or_never()
-        .unwrap();
-    let invalid = trim_chunk(&server.0, &cancel, &trim(Some(-1)), None, 0, 0)
-        .now_or_never()
-        .unwrap();
-    assert!(matches!(failed, Outcome::Skipped));
-    assert!(matches!(invalid, Outcome::Untouched));
-    let host = server.0.0.lock().unwrap();
-    assert!(host.generated.contains(&(0, 0)));
-    assert!(host.deletes.is_empty());
-    assert!(host.loads.is_empty());
+    assert!(state().tasks["world"].paused);
+    tick(&server);
+    let (n, refused) = resume(Some("world"), None);
+    assert_eq!(n, 0);
+    assert!(refused[0].contains("/chunkloader cancel"));
+    assert!(state().tasks["world"].paused);
+    tick(&server);
+    assert!(server.0.0.lock().unwrap().deletes.is_empty());
+    // Still saved, with the filter value intact.
+    assert_eq!(read_saved()[0].trim.unwrap().inhabited_max, Some(600));
+    assert!(start(legacy_file(), None, None).is_err());
+    assert_eq!(cancel(Some("world")), 1);
+    assert!(!has_task("world"));
+    assert!(read_saved().is_empty());
 }
 
 #[test]
@@ -207,10 +184,27 @@ fn trim_scan_tokens_are_not_reset_when_entering_retry_phase() {
 }
 
 #[test]
+fn damaged_trim_save_without_spec_never_deletes_retries() {
+    let _guard = setup();
+    let mut s = spec();
+    s.kind = TaskKind::Trim;
+    s.processed = 3;
+    s.retry = vec![(0, 0)];
+    let mut task = new_task(s, None, false, now() - 2.0, None, 1);
+    task.next_retry = 0.0;
+    state().tasks.insert("world".into(), task);
+    let server = server();
+    server.0.0.lock().unwrap().generated.insert((0, 0));
+    tick(&server);
+    assert!(server.0.0.lock().unwrap().deletes.is_empty());
+}
+
+#[test]
 fn trim_retries_spend_same_rate_bucket_as_scan() {
     let _guard = setup();
     let mut s = spec();
     s.kind = TaskKind::Trim;
+    s.trim = Some(trim(None));
     s.processed = 3;
     s.retry = vec![(-1, 0), (0, 0), (1, 0)];
     let mut task = new_task(s, None, false, now() - 2.0, None, 1);

@@ -37,12 +37,6 @@ function Get-NativeOutput {
     & $Executable @ArgumentList 2>$null
 }
 
-function Test-GitQuiet {
-    param([string[]]$ArgumentList)
-    $ErrorActionPreference = 'Continue'
-    & git @ArgumentList 2>&1 | Out-Null
-    $LASTEXITCODE -eq 0
-}
 
 if (!(Test-Path -LiteralPath $PumpkinSource)) {
     Invoke-Checked 'git' @('clone', '--no-checkout', 'https://github.com/Pumpkin-MC/Pumpkin', $PumpkinSource)
@@ -53,23 +47,12 @@ $head = Get-NativeOutput 'git' @('-C', $PumpkinSource, 'rev-parse', 'HEAD')
 if ($LASTEXITCODE -ne 0 -or "$head".Trim() -ne $baseCommit) {
     throw "PumpkinSource must be a checkout of $baseCommit. Use a separate checkout for this build."
 }
-$patchPath = Join-Path $repoRoot 'server/pumpkin-atomic-trim.patch'
-if (Test-GitQuiet @('-C', $PumpkinSource, 'apply', '--check', $patchPath)) {
-    Invoke-Checked 'git' @('-C', $PumpkinSource, 'apply', $patchPath)
-} elseif (!(Test-GitQuiet @('-C', $PumpkinSource, 'apply', '--reverse', '--check', $patchPath))) {
-    throw 'The exact server patch cannot be applied or verified. Use a clean checkout.'
-}
 
 New-Item -ItemType Directory -Force $TargetDirectory, $OutputDirectory | Out-Null
 $TargetDirectory = (Resolve-Path -LiteralPath $TargetDirectory).Path
 $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
-$sdkPath = (Join-Path $PumpkinSource 'crates/pumpkin-plugin-api-v0_2').Replace('\', '/')
-if ($sdkPath.Contains("'")) { throw 'PumpkinSource path must not contain a single quote.' }
-# TOML literal strings avoid double quotes, which Windows PowerShell 5.1 strips from native arguments.
-$patchConfig = "patch.'https://github.com/Pumpkin-MC/Pumpkin'.pumpkin-plugin-api-v0_2.path='$sdkPath'"
 $savedTarget = $env:CARGO_TARGET_DIR
-$lockPath = Join-Path $repoRoot 'Cargo.lock'
-$savedLock = [IO.File]::ReadAllBytes($lockPath)
+
 $sourceCommit = Get-NativeOutput 'git' @('-C', $repoRoot, 'rev-parse', 'HEAD')
 if ($LASTEXITCODE -ne 0) { throw 'Could not identify plugin source commit.' }
 $dirty = [bool](Get-NativeOutput 'git' @('-C', $repoRoot, 'status', '--porcelain', '--untracked-files=no'))
@@ -111,12 +94,12 @@ try {
     # Unit separator lets paths contain spaces; only the WASM build gets these flags.
     $env:CARGO_ENCODED_RUSTFLAGS = $remaps -join [char]0x1f
     try {
-        # This local SDK override changes Cargo.lock's source, so restore its original bytes below.
-        Invoke-Checked 'cargo' @('--config', $patchConfig, 'build', '--release', '--target', 'wasm32-wasip3', '--lib', '--example', 'trim_fixture')
+        Invoke-Checked 'cargo' @('build', '--locked', '--release', '--target', 'wasm32-wasip3', '--lib', '--example', 'trim_fixture')
     } finally {
         $env:CARGO_ENCODED_RUSTFLAGS = $savedEncodedFlags
     }
     if (!$SkipServerBuild) {
+        # Official Pumpkin release builds do not enable `plugin-v0_2`, so build a matching server.
         Invoke-Checked 'cargo' @('build', '--locked', '--manifest-path', (Join-Path $PumpkinSource 'Cargo.toml'), '--release', '-p', 'pumpkin', '--features', 'plugin-v0_2')
     }
     Copy-Item -LiteralPath (Join-Path $TargetDirectory 'wasm32-wasip3/release/chunkloader.wasm') -Destination $OutputDirectory
@@ -134,7 +117,6 @@ try {
         server_built = !$SkipServerBuild
         server_worktree_diff_sha256 = $serverDiffHash
         server_untracked_files_sha256 = $serverUntrackedHashes
-        server_patch_sha256 = (Get-FileHash -LiteralPath $patchPath -Algorithm SHA256).Hash.ToLowerInvariant()
         plugin_source_commit = $sourceCommit.Trim()
         plugin_tracked_changes = $dirty
         plugin_untracked_files = $pluginUntracked
@@ -142,7 +124,6 @@ try {
         artifacts_sha256 = $hashes
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'build-info.json') -Encoding utf8
 } finally {
-    [IO.File]::WriteAllBytes($lockPath, $savedLock)
     $env:CARGO_TARGET_DIR = $savedTarget
     Pop-Location
 }

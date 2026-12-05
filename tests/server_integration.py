@@ -1,4 +1,4 @@
-"""Run the real ChunkLoader/atomic-trim scenario in a disposable Pumpkin world."""
+"""Run the real ChunkLoader/trim scenario in a disposable Pumpkin world."""
 import argparse
 import json
 import queue
@@ -136,24 +136,30 @@ def run(args):
             server.send("chunkloader center 8000 8000", "Center changed")
             server.send("chunkloader radius 16", "Radius changed")
             server.send("chunkloader limit 1", "Limited to 1")
-            server.send("chunkloader trim inside inhabited 10000", "confirm")
+            server.send("chunkloader trim inside", "confirm")
             server.send("chunkloader confirm", "Trim started")
             server.wait("Trim scan finished.*Retrying 9 loaded", timeout=60)
-            server.send("trimfixture raise", "TRIM_FIXTURE raised 500,500")
+            line = server.send("trimfixture count", "TRIM_FIXTURE held generated")
+            assert "generated=9" in line, line
             server.send("chunkloader pause", "Paused")
             server.stop()
             server = Server(executable, directory, transcript)
             server.send("chunkloader progress", "Trim paused")
+            server.send("trimfixture hold", "TRIM_FIXTURE holding 9")
             server.send("chunkloader continue", "Continuing")
+            # Let more than one 10 s retry round pass while the chunks are still loaded.
+            time.sleep(15)
+            line = server.send("trimfixture count", "TRIM_FIXTURE held generated")
+            assert "generated=9" in line, line
             server.send("trimfixture release", "TRIM_FIXTURE released")
-            server.wait("Trim finished.*Deleted: 7", timeout=180)
+            server.wait("Trim finished.*Deleted: 9", timeout=180)
             line = server.send("trimfixture report", "TRIM_FIXTURE result")
-            assert "preserved=2 deleted=7 unexpected=0" in line, line
+            assert "deleted=9 preserved=3 unexpected=0" in line, line
             server.stop()
             # Disk survival is checked with a fresh process, before any fixture loads chunks.
             server = Server(executable, directory, transcript)
             line = server.send("trimfixture report", "TRIM_FIXTURE result")
-            assert "preserved=2 deleted=7 unexpected=0" in line, line
+            assert "deleted=9 preserved=3 unexpected=0" in line, line
             server.stop()
             server = None
         finally:
@@ -161,7 +167,7 @@ def run(args):
                 server.stop()
     lines = transcript_path.read_text(encoding="utf-8")
     assert not re.search(r"(?i)(panicked at|stack overflow|wasm trap|failed to load plugin)", lines), "Server/plugin failure in transcript"
-    result = {"passed": True, "scenario": "loaded retry exceeds inhabited limit; disk survival after restart", "preserved": 2, "deleted": 7, "transcript": str(transcript_path)}
+    result = {"passed": True, "scenario": "loaded chunks retried across pause and restart; unselected chunks kept; disk survival after restart", "preserved": 3, "deleted": 9, "transcript": str(transcript_path)}
     (directory / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result), flush=True)
 

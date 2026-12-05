@@ -7,15 +7,16 @@ It reimplements the behaviour of [Chunky](https://github.com/pop4959/Chunky) (GP
 code, not a port of the Java source. Licensed GPL-3.0-or-later, see `LICENSE`.
 
 Status: plugin scheduler regressions pass (92 tests). The disposable-world server regression below
-passed against the patched server on Windows and on Linux (Ubuntu, x86_64): 2 chunks kept, 7
-deleted, same after restart. Player/operator permissions with a real client are not yet checked.
+passes on an unmodified Pumpkin server. Player/operator permissions with a real client are not yet
+checked.
 
 ## Requirements
 
-This build requires the coordinated Pumpkin patch in `server/pumpkin-atomic-trim.patch`, based on
-`5bc73fbba8a9ea7784c0d9e5636308c1ec4a2b2b`, with `plugin-v0_2` enabled. An unpatched server cannot
-load the new conditional-delete import. This patch is not merged upstream. Build both artifacts
-with `pwsh -File scripts/build-compatible.ps1`; see Build below.
+ChunkLoader uses Pumpkin's plugin API v0.2, which is the only API that can load and generate chunks.
+It runs on an unmodified Pumpkin server built with the `plugin-v0_2` Cargo feature, tested at
+`5bc73fbba8a9ea7784c0d9e5636308c1ec4a2b2b`. Official Pumpkin release and nightly builds do not
+enable that feature yet ("Off until the v0.2 ABI is finished"), so they refuse the plugin.
+`scripts/build-compatible.ps1` builds a matching server; see Build below.
 
 The plugin requests `fs.read.data` and `fs.write.data` to save tasks and configuration.
 
@@ -30,7 +31,7 @@ All under `/chunkloader`, permission `chunkloader:command` (default: operators, 
 | `cancel [world]` | Needs `/chunkloader confirm` within 30 s. Without a world it cancels every task. |
 | `confirm` | Runs your pending `cancel` or `trim`. Pending actions are per sender and expire after 30 s. |
 | `progress` | Print the state of every task (generate and trim). |
-| `trim [world] [shape] [centerX] [centerZ] [radius] [radiusZ] [inside\|outside] [inhabited <ticks>]` | Delete generated chunks outside (default) or inside the selection. See Trim below. Needs `/chunkloader confirm`. |
+| `trim [world] [shape] [centerX] [centerZ] [radius] [radiusZ] [inside\|outside]` | Delete generated chunks outside (default) or inside the selection. See Trim below. Needs `/chunkloader confirm`. |
 | `reload` | Reload `data/config.json`. |
 | `quiet <seconds>` | Seconds between progress messages (minimum 1). Saved to the config. |
 | `silent` | Toggle progress messages. Saved to the config. |
@@ -120,15 +121,14 @@ it scans a known area:
   that is not inside the selection. It refuses with "Set a world border first" when the border diameter is
   above 100000 blocks.
 - `inside`: scans only the selection and deletes every generated chunk in it.
-- `inhabited <ticks>`: only chunks whose inhabited time is at most that many ticks are deleted. The
-  patched host reads persisted data without loading and guards the check and deletion against chunk
-  loading and saving. The initial scan and every retry use this operation; read errors prevent deletion.
-  This makes eligibility checking and deletion exclusive against those operations; it is not a
-  power-loss transaction across chunk, entity and point-of-interest storage.
 
-Loaded chunks are deferred. Filtered deletion checks this under the host coordinate guard. Unfiltered
-trim uses the original Pumpkin API, which checks loaded state at entry but does not exclude later loads.
-Deferred chunks are retried every 10 s for up to 30 rounds. Every retry batch spends tokens from the
+Earlier versions had an `inhabited <ticks>` filter. The v0.2 API cannot read inhabited time and
+delete in one step, so a chunk could pass the check and then exceed the limit before deletion. The
+filter was removed. A trim saved with that filter by an older version never runs: it stays paused
+and saved, and `cancel` removes it.
+
+Loaded chunks are deferred. The Pumpkin API checks the loaded state when a deletion starts but does
+not block a load that begins later. Deferred chunks are retried every 10 s for up to 30 rounds. Every retry batch spends tokens from the
 same per-task rate limiter; large queues and low limits can make rounds take longer than 10 s. Chunks still
 loaded after that, and chunks the host refuses to delete, are counted as skipped. The retry list is saved with
 the task. In outside mode the kept area gets a margin of 2 to 5 chunks for non-rectangular shapes (circle,
@@ -138,7 +138,7 @@ with Deleted and Skipped counts, is saved and resumes like other tasks. Deleted 
 restart from 0 after a restart. Only one task per world exists at a time. Keep players away from the
 area and back up the world first, a delete cannot be undone.
 
-A world named `inside`, `outside` or `inhabited` cannot be passed to `trim` as the world argument, because the
+A world named `inside` or `outside` cannot be passed to `trim` as the world argument, because the
 keyword wins. Select it first with `world <name>` and run `trim` without a world.
 
 Radii are limited to 30000000 blocks on either axis.
@@ -166,7 +166,8 @@ Needs Rust 1.97+ and the target: `rustup target add wasm32-wasip3`.
 
 ```
 cargo test                                  # host target, pure logic
-pwsh -File scripts/build-compatible.ps1      # matching patched server and WASM plugin
+cargo wasm                                  # WASM plugin only (alias in .cargo/config.toml)
+pwsh -File scripts/build-compatible.ps1      # matching server (plugin-v0_2) and WASM plugin
 ```
 
 Windows PowerShell 5.1 also works when PowerShell 7 is not installed:
@@ -196,19 +197,14 @@ Output: `dist/chunkloader.wasm`, `dist/pumpkin.exe` (`dist/pumpkin` on Unix) and
 `dist/trim_fixture.wasm` is test-only; never install it on a player server.
 
 The script accepts `-PumpkinSource <checkout-at-pinned-base>` and `-TargetDirectory <short-cache-path>`.
-Use a dedicated checkout whose HEAD is exactly the pinned base, leaving the server patch uncommitted
-there. The default creates one under `.build/Pumpkin`. A checkout with the server changes committed
-needs a separate checkout at that base for this helper.
-It applies or checks the bundled server patch and temporarily overrides the SDK path, restoring
-Cargo.lock afterwards. Supplied checkouts can contain other local changes: build-info records the
-normalized tracked diff hash and hashes of untracked server files, so do not treat the base and patch
-hash alone as proof of the complete source tree. Plugin tracked status is recorded before the SDK
-override, alongside untracked file names.
+The Pumpkin checkout's HEAD must be exactly the pinned base. The default clones one into
+`.build/Pumpkin`. build-info records the hash of any tracked changes and of untracked files in that
+checkout (an empty diff means an unmodified server), plus the plugin commit, whether the plugin has
+uncommitted tracked changes, and untracked file names.
 `-SkipServerBuild` writes plugin artifacts to `dist/plugin-only` by default, marks `server_built=false`,
 and neither copies nor hashes a server. An explicit output directory must contain no server artifact;
 this prevents pairing a new plugin with a stale executable. Build a matching server separately before
 using those plugin artifacts.
-Plain `cargo wasm` against the original upstream SDK cannot compile the new import.
 
 Run the disposable-world regression with Python 3:
 
@@ -216,9 +212,10 @@ Run the disposable-world regression with Python 3:
 python tests/server_integration.py --server dist/pumpkin.exe --plugin dist/chunkloader.wasm --fixture dist/trim_fixture.wasm
 ```
 
-This creates a temporary world on loopback port 25603, queues nine loaded chunks, raises one above
-the inhabited limit, pauses and restarts, then releases the chunks. Two protected chunks must survive
-and seven must be deleted, including after a further restart. Console output and JSON results stay
+This creates a temporary world on loopback port 25603 and holds nine chunks loaded. An `inside`
+trim queues them for retry, then the test pauses and restarts the server, holds the chunks again,
+continues, checks that all nine still exist after a retry round, and releases them. All nine must be deleted and three generated chunks outside the selection must survive,
+including after a further restart. Console output and JSON results stay
 in that temporary directory. Use `--port` or `--work-root` to override locations. No existing world
 is touched. Player/operator permissions still require a real-client check.
 

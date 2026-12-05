@@ -59,7 +59,9 @@ impl TaskKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrimSpec {
     pub outside: bool,
-    /// Only delete chunks whose inhabited time is at most this many ticks.
+    /// Read from files saved by an earlier version, never set on new tasks. A trim carrying it
+    /// refuses to run (see `has_legacy_filter`) so it can never become an unfiltered trim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inhabited_max: Option<i64>,
     pub keep_shape: Shape,
     pub keep_center_x: i32,
@@ -94,18 +96,15 @@ impl TrimSpec {
         )
     }
 
-    /// Whether a scanned chunk is in the delete set, before the inhabited filter. `poly` is
+    /// Whether a scanned chunk is in the delete set. `poly` is
     /// `keep_region().poly()`, passed in so hot loops build it once.
     pub fn selects(&self, poly: Option<&Poly>, x: i32, z: i32) -> bool {
         !self.outside || !self.keep_region().contains_with(poly, x, z)
     }
 
-    /// Whether the inhabited filter lets a chunk with this inhabited time be deleted.
-    pub const fn passes_inhabited(&self, inhabited: i64) -> bool {
-        match self.inhabited_max {
-            Some(max) => inhabited <= max,
-            None => true,
-        }
+    /// Whether this trim was saved with the removed inhabited filter and must not run.
+    pub const fn has_legacy_filter(&self) -> bool {
+        self.inhabited_max.is_some()
     }
 }
 
@@ -583,7 +582,7 @@ mod tests {
         spec.kind = TaskKind::Trim;
         spec.trim = Some(TrimSpec {
             outside: true,
-            inhabited_max: Some(100),
+            inhabited_max: None,
             keep_shape: Shape::Circle,
             keep_center_x: 1,
             keep_center_z: -1,
@@ -592,7 +591,20 @@ mod tests {
         });
         let text = encode_tasks(std::slice::from_ref(&spec));
         assert!(text.contains("\"trim\""));
+        assert!(!text.contains("inhabited_max"));
         assert_eq!(decode_tasks(&text).unwrap(), vec![spec]);
+    }
+
+    #[test]
+    fn old_trim_file_keeps_inhabited_max() {
+        let old = r#"{"version":1,"tasks":[{"world":"w","center_x":0,"center_z":0,
+            "radius":3,"shape":"square","pattern":"region","processed":0,"kind":"trim",
+            "trim":{"outside":true,"inhabited_max":600,"keep_shape":"square",
+            "keep_center_x":0,"keep_center_z":0,"keep_radius_x":2,"keep_radius_z":2}}]}"#;
+        let t = decode_tasks(old).unwrap()[0].trim.unwrap();
+        assert_eq!(t.inhabited_max, Some(600));
+        assert!(t.has_legacy_filter());
+        assert!(!trim(true, None).has_legacy_filter());
     }
 
     /// Panics if some chunk containing a selected block is outside the keep region.
@@ -748,15 +760,6 @@ mod tests {
         t.keep_shape = Shape::Hexagon;
         let poly = t.keep_region().poly();
         assert!(!t.selects(poly.as_ref(), 0, 0));
-    }
-
-    #[test]
-    fn inhabited_filter() {
-        assert!(trim(true, None).passes_inhabited(i64::MAX));
-        let t = trim(true, Some(100));
-        assert!(t.passes_inhabited(100));
-        assert!(t.passes_inhabited(0));
-        assert!(!t.passes_inhabited(101));
     }
 
     #[test]
