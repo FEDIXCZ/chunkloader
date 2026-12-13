@@ -29,7 +29,3 @@ opt-level = "s"
 lto = true
 strip = true
 
-[[example]]
-name = "trim_fixture"
-path = "examples/server_fixture.rs"
-crate-type = ["cdylib"]
