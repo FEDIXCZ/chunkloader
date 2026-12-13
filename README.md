@@ -6,7 +6,7 @@ server, written in Rust.
 It reimplements the behaviour of [Chunky](https://github.com/pop4959/Chunky) (GPL-3.0). It is fresh
 code, not a port of the Java source. Licensed GPL-3.0-or-later, see `LICENSE`.
 
-Status: plugin scheduler regressions pass (92 tests). The disposable-world server regression below
+Status: plugin scheduler regressions pass (92 tests). The disposable-world server regression
 passes on an unmodified Pumpkin server. Player/operator permissions with a real client are not yet
 checked.
 
@@ -16,8 +16,7 @@ ChunkLoader uses Pumpkin's plugin API v0.2, which is the only API that can load 
 Since Pumpkin 0.3.0 (`0.3.0+26.4-26.70`, release of 2026-12-12) every official build loads v0.2
 plugins, so no special server build is needed. The plugin is built and tested against that release,
 commit `6f6321a824462476d958f854b29c11bf005e6993`. Older Pumpkin builds without the `plugin-v0_2`
-feature refuse the plugin. `scripts/build-compatible.ps1` can still build a matching server for the
-regression test; see Build below.
+feature refuse the plugin.
 
 The plugin requests `fs.read.data` and `fs.write.data` to save tasks and configuration.
 
@@ -166,64 +165,37 @@ csv list and refuses to resume (the message says why) if the file changed.
 Needs Rust 1.100+ and the target: `rustup target add wasm32-wasip3`.
 
 ```
-cargo test                                  # host target, pure logic
-cargo wasm                                  # WASM plugin only (alias in .cargo/config.toml)
-pwsh -File scripts/build-compatible.ps1      # matching server and WASM plugin
+cargo test                                  # host target, pure logic and scheduler
+cargo wasm                                  # WASM plugin (alias in .cargo/config.toml)
 ```
 
-Windows PowerShell 5.1 also works when PowerShell 7 is not installed:
-`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-compatible.ps1`.
+Output: `target/wasm32-wasip3/release/chunkloader.wasm`. Install it in the server's `plugins/`
+folder and restart the server after a graceful shutdown.
+
+No default `[build] target` is set in `.cargo/config.toml` so `cargo test` runs on the host.
+
+The SDK dependency is `pumpkin-plugin-api` (plugin API v0.2) as a git dependency pinned to Pumpkin commit
+`6f6321a824462476d958f854b29c11bf005e6993` (the Pumpkin 0.3.0 release).
 
 ### Reproducible WASM
 
-The release WASM is built on Linux (x86_64) with Rust 1.100.1 and the default layout, where the
-script clones Pumpkin into `.build/Pumpkin` inside the checkout:
+Release builds are made on Linux (x86_64) with Rust 1.100.1. Panic messages embed source paths,
+so map machine-specific roots to fixed names:
 
 ```
 rustup toolchain install 1.100.1 && rustup override set 1.100.1
 rustup target add wasm32-wasip3
 git clone https://github.com/FEDIXCZ/chunkloader && cd chunkloader && git checkout <commit>
-pwsh -File scripts/build-compatible.ps1
-sha256sum dist/chunkloader.wasm
+SYSROOT=$(rustc --print sysroot)
+HASH=$(rustc -vV | sed -n 's/^commit-hash: //p')
+export CARGO_ENCODED_RUSTFLAGS="$(printf -- '--remap-path-prefix=%s=/cargo\x1f--remap-path-prefix=%s=/rustc/%s\x1f--remap-path-prefix=%s=/chunkloader' \
+  "${CARGO_HOME:-$HOME/.cargo}" "$SYSROOT/lib/rustlib/src/rust" "$HASH" "$PWD")"
+cargo build --locked --release --target wasm32-wasip3 --lib
+sha256sum target/wasm32-wasip3/release/chunkloader.wasm
 ```
 
-The script maps machine-specific source paths (Cargo home, toolchain, checkout, Pumpkin) to fixed
-names, so the checkout location and target directory do not change the output. Builds from
-different absolute paths and fresh target directories gave the same SHA256. Two things still change
-the bytes: a `-PumpkinSource` outside the checkout, and building on Windows, where Cargo embeds
-`\` separators in panic locations. Compare Linux builds with Linux builds.
-
-Output: `dist/chunkloader.wasm`, `dist/pumpkin.exe` (`dist/pumpkin` on Unix) and
-`dist/build-info.json` with source and artifact hashes. Install the plugin in `plugins/` and run the matching server after graceful shutdown.
-`dist/trim_fixture.wasm` is test-only; never install it on a player server.
-
-The script accepts `-PumpkinSource <checkout-at-pinned-base>` and `-TargetDirectory <short-cache-path>`.
-The Pumpkin checkout's HEAD must be exactly the pinned base. The default clones one into
-`.build/Pumpkin`. build-info records the hash of any tracked changes and of untracked files in that
-checkout (an empty diff means an unmodified server), plus the plugin commit, whether the plugin has
-uncommitted tracked changes, and untracked file names.
-`-SkipServerBuild` writes plugin artifacts to `dist/plugin-only` by default, marks `server_built=false`,
-and neither copies nor hashes a server. An explicit output directory must contain no server artifact;
-this prevents pairing a new plugin with a stale executable. Build a matching server separately before
-using those plugin artifacts.
-
-Run the disposable-world regression with Python 3:
-
-```powershell
-python tests/server_integration.py --server dist/pumpkin.exe --plugin dist/chunkloader.wasm --fixture dist/trim_fixture.wasm
-```
-
-This creates a temporary world on loopback port 25603 and holds nine chunks loaded. An `inside`
-trim queues them for retry, then the test pauses and restarts the server, holds the chunks again,
-continues, checks that all nine still exist after a retry round, and releases them. All nine must be deleted and three generated chunks outside the selection must survive,
-including after a further restart. Console output and JSON results stay
-in that temporary directory. Use `--port` or `--work-root` to override locations. No existing world
-is touched. Player/operator permissions still require a real-client check.
-
-No default `[build] target` is set in `.cargo/config.toml` so `cargo test` runs on the host.
-
-The SDK dependency is `pumpkin-plugin-api` (plugin API v0.2) as a git dependency pinned to Pumpkin commit
-`6f6321a824462476d958f854b29c11bf005e6993`.
+Builds on Windows differ in bytes because Cargo embeds `\` separators in panic locations. Compare
+Linux builds with Linux builds. The real-server regression tests are kept outside this repository.
 
 ## Layout
 
