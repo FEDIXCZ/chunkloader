@@ -1,6 +1,6 @@
 //! Plugin entry point.
 
-use pumpkin_plugin_api_v0_2::{
+use pumpkin_plugin_api::{
     Context, Plugin, PluginMetadata, Result,
     host::permission::{Permission, PermissionDefault, PermissionLevel},
     permissions::{FS_READ_DATA, FS_WRITE_DATA},
@@ -35,7 +35,9 @@ impl Plugin for ChunkLoader {
             default: PermissionDefault::Op(PermissionLevel::Two),
             children: Vec::new(),
         })?;
-        context.register_command(commands::build(), commands::PERMISSION);
+        context
+            .register_command(commands::build(), commands::PERMISSION.into())
+            .await;
 
         task::init();
         task::reload_config();

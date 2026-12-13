@@ -2,7 +2,7 @@
 name = "chunkloader"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.100"
 description = "Chunk pre-generation plugin for the Pumpkin Minecraft server, reimplementing the behaviour of Chunky"
 license = "GPL-3.0-or-later"
 publish = false
@@ -16,7 +16,7 @@ serde_json = "1"
 
 # Only the wasm build talks to the host, so host-side `cargo test` stays light.
 [target.'cfg(target_family = "wasm")'.dependencies]
-pumpkin-plugin-api-v0_2 = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "5bc73fbba8a9ea7784c0d9e5636308c1ec4a2b2b" }
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "6f6321a824462476d958f854b29c11bf005e6993" }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 

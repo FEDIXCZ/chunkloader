@@ -24,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 function git {
     $global:LASTEXITCODE = 0
     if ($args -contains 'rev-parse') {
-        if ($args -contains $global:testPumpkinSource) { '5bc73fbba8a9ea7784c0d9e5636308c1ec4a2b2b' }
+        if ($args -contains $global:testPumpkinSource) { '6f6321a824462476d958f854b29c11bf005e6993' }
         else { 'plugin-source-commit' }
     }
 }

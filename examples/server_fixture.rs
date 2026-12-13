@@ -1,7 +1,7 @@
 //! Disposable-world fixture. Never install this plugin on a player's server.
 #![cfg(target_family = "wasm")]
 
-use pumpkin_plugin_api_v0_2::{
+use pumpkin_plugin_api::{
     Context, Plugin, PluginMetadata, Result, Server, TextComponent,
     command::{Command, CommandError, CommandNode, CommandSender, ConsumedArgs},
     commands::CommandHandler,
@@ -142,7 +142,9 @@ impl Plugin for Fixture {
             .then(CommandNode::literal("count").execute(Action::Count))
             .then(CommandNode::literal("release").execute(Action::Release))
             .then(CommandNode::literal("report").execute(Action::Report));
-        context.register_command(command, "minecraft:command.op");
+        context
+            .register_command(command, "minecraft:command.op".into())
+            .await;
         Ok(())
     }
 }
