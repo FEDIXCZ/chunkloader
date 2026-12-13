@@ -1,6 +1,6 @@
 //! The `/chunkloader` command tree.
 
-use pumpkin_plugin_api_v0_2::{
+use pumpkin_plugin_api::{
     Server, TextComponent,
     command::{
         Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, ConsumedArgs,

@@ -13,10 +13,11 @@ checked.
 ## Requirements
 
 ChunkLoader uses Pumpkin's plugin API v0.2, which is the only API that can load and generate chunks.
-It runs on an unmodified Pumpkin server built with the `plugin-v0_2` Cargo feature, tested at
-`5bc73fbba8a9ea7784c0d9e5636308c1ec4a2b2b`. Official Pumpkin release and nightly builds do not
-enable that feature yet ("Off until the v0.2 ABI is finished"), so they refuse the plugin.
-`scripts/build-compatible.ps1` builds a matching server; see Build below.
+Since Pumpkin 0.3.0 (`0.3.0+26.4-26.70`, release of 2026-12-12) every official build loads v0.2
+plugins, so no special server build is needed. The plugin is built and tested against that release,
+commit `6f6321a824462476d958f854b29c11bf005e6993`. Older Pumpkin builds without the `plugin-v0_2`
+feature refuse the plugin. `scripts/build-compatible.ps1` can still build a matching server for the
+regression test; see Build below.
 
 The plugin requests `fs.read.data` and `fs.write.data` to save tasks and configuration.
 
@@ -162,12 +163,12 @@ csv list and refuses to resume (the message says why) if the file changed.
 
 ## Build
 
-Needs Rust 1.97+ and the target: `rustup target add wasm32-wasip3`.
+Needs Rust 1.100+ and the target: `rustup target add wasm32-wasip3`.
 
 ```
 cargo test                                  # host target, pure logic
 cargo wasm                                  # WASM plugin only (alias in .cargo/config.toml)
-pwsh -File scripts/build-compatible.ps1      # matching server (plugin-v0_2) and WASM plugin
+pwsh -File scripts/build-compatible.ps1      # matching server and WASM plugin
 ```
 
 Windows PowerShell 5.1 also works when PowerShell 7 is not installed:
@@ -221,8 +222,8 @@ is touched. Player/operator permissions still require a real-client check.
 
 No default `[build] target` is set in `.cargo/config.toml` so `cargo test` runs on the host.
 
-The SDK dependency is `pumpkin-plugin-api-v0_2` as a git dependency pinned to Pumpkin commit
-`5bc73fbba8a9ea7784c0d9e5636308c1ec4a2b2b`.
+The SDK dependency is `pumpkin-plugin-api` (plugin API v0.2) as a git dependency pinned to Pumpkin commit
+`6f6321a824462476d958f854b29c11bf005e6993`.
 
 ## Layout
 

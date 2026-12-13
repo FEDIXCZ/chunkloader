@@ -7,7 +7,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$baseCommit = '5bc73fbba8a9ea7784c0d9e5636308c1ec4a2b2b'
+$baseCommit = '6f6321a824462476d958f854b29c11bf005e6993'
 if (!$PumpkinSource) { $PumpkinSource = Join-Path $repoRoot '.build/Pumpkin' }
 if (!$TargetDirectory) { $TargetDirectory = Join-Path ([IO.Path]::GetTempPath()) 'cl-target' }
 if (!$OutputDirectory) {
@@ -99,8 +99,8 @@ try {
         $env:CARGO_ENCODED_RUSTFLAGS = $savedEncodedFlags
     }
     if (!$SkipServerBuild) {
-        # Official Pumpkin release builds do not enable `plugin-v0_2`, so build a matching server.
-        Invoke-Checked 'cargo' @('build', '--locked', '--manifest-path', (Join-Path $PumpkinSource 'Cargo.toml'), '--release', '-p', 'pumpkin', '--features', 'plugin-v0_2')
+        # Build the server from the same pinned release so the regression runs a matching pair.
+        Invoke-Checked 'cargo' @('build', '--locked', '--manifest-path', (Join-Path $PumpkinSource 'Cargo.toml'), '--release', '-p', 'pumpkin')
     }
     Copy-Item -LiteralPath (Join-Path $TargetDirectory 'wasm32-wasip3/release/chunkloader.wasm') -Destination $OutputDirectory
     Copy-Item -LiteralPath (Join-Path $TargetDirectory 'wasm32-wasip3/release/examples/trim_fixture.wasm') -Destination $OutputDirectory

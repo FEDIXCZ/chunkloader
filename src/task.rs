@@ -18,7 +18,7 @@ use std::{
 use crate::task_test_support::{Server, TextComponent, World, fs, scheduler, uuid::Uuid};
 use futures_util::future::join_all;
 #[cfg(target_family = "wasm")]
-use pumpkin_plugin_api_v0_2::{Server, TextComponent, World, scheduler, uuid::Uuid};
+use pumpkin_plugin_api::{Server, TextComponent, World, scheduler, uuid::Uuid};
 #[cfg(any(not(test), target_family = "wasm"))]
 use std::fs;
 
