@@ -19,8 +19,10 @@ commit `6f6321a824462476d958f854b29c11bf005e6993`. Older Pumpkin builds without 
 feature refuse the plugin.
 
 The plugin requests `fs.read.data` and `fs.write.data` to save tasks and configuration, and
-`http.outbound` for the update check (see Update check). Without `http.outbound` everything else
-works and the check just fails quietly.
+`http.outbound` for the update check (see Update check). Pumpkin asks the server console to approve
+these permissions when a plugin version with a new permission list loads for the first time
+(unless `ask_permission_confirmation` is off) and remembers the answer. Refusing them stops the
+plugin from loading, so 0.3.0 needs that one approval after the update from 0.2.0.
 
 ## Commands
 
