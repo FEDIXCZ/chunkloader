@@ -62,6 +62,7 @@ enum Kind {
     Update,
     Quiet,
     Silent,
+    Bossbar,
     Limit,
     /// `help`; `true` when a page argument is present.
     Help(bool),
@@ -418,6 +419,18 @@ impl Handler {
                     },
                 );
             }
+            Kind::Bossbar => {
+                let on = task::toggle_bossbar();
+                say(
+                    sender,
+                    lang,
+                    if on {
+                        msg!("[ChunkLoader] Progress is now shown in a boss bar.")
+                    } else {
+                        msg!("[ChunkLoader] Progress is now shown in chat.")
+                    },
+                );
+            }
             Kind::Limit => {
                 let cps = int_arg(args, "cps")?.max(0);
                 task::set_rate_limit(cps.unsigned_abs());
@@ -726,6 +739,7 @@ pub fn build() -> Command {
     .then(leaf("update", Kind::Update))
     .then(quiet)
     .then(leaf("silent", Kind::Silent))
+    .then(leaf("bossbar", Kind::Bossbar))
     .then(limit)
     .then(help)
 }

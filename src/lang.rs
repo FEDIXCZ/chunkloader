@@ -228,6 +228,14 @@ static CS: &[(&str, &str)] = &[
         "[ChunkLoader] Zprávy o průběhu jsou teď vypnuté (silent).",
     ),
     (
+        "[ChunkLoader] Progress is now shown in a boss bar.",
+        "[ChunkLoader] Průběh se teď zobrazuje v boss baru.",
+    ),
+    (
+        "[ChunkLoader] Progress is now shown in chat.",
+        "[ChunkLoader] Průběh se teď zobrazuje v chatu.",
+    ),
+    (
         "[ChunkLoader] Progress messages are now on.",
         "[ChunkLoader] Zprávy o průběhu jsou teď zapnuté.",
     ),
@@ -468,6 +476,10 @@ static CS: &[(&str, &str)] = &[
     (
         "Toggle progress messages",
         "Zapnout/vypnout zprávy o průběhu",
+    ),
+    (
+        "Toggle boss bar or chat progress",
+        "Přepnout průběh mezi boss barem a chatem",
     ),
     (
         "Cap chunks per second, 0 = off",

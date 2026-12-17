@@ -499,3 +499,16 @@ fn chat_progress_when_the_boss_bar_is_off() {
     assert_eq!(messages.len(), 1);
     assert!(messages[0].contains("running for world"));
 }
+
+#[test]
+fn bossbar_command_toggles_and_hides_bars() {
+    let _guard = setup();
+    display::HIDDEN.lock().unwrap().clear();
+    let task = new_task(spec(), None, false, now(), Some((1, 2)), 0);
+    state().tasks.insert("world".into(), task);
+    assert!(!toggle_bossbar());
+    assert!(!config().progress_bossbar);
+    assert_eq!(display::HIDDEN.lock().unwrap().clone(), vec!["world"]);
+    assert!(toggle_bossbar());
+    assert!(config().progress_bossbar);
+}

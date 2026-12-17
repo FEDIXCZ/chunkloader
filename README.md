@@ -6,7 +6,7 @@ server, written in Rust.
 It reimplements the behaviour of [Chunky](https://github.com/pop4959/Chunky) (GPL-3.0). It is fresh
 code, not a port of the Java source. Licensed GPL-3.0-or-later, see `LICENSE`.
 
-Status: plugin scheduler regressions pass (116 tests). The disposable-world server regression
+Status: plugin scheduler regressions pass (117 tests). The disposable-world server regression
 passes on an unmodified Pumpkin server. Player/operator permissions with a real client are not yet
 checked.
 
@@ -40,6 +40,7 @@ All under `/chunkloader`, permission `chunkloader:command` (default: operators, 
 | `update` | Check GitHub for a newer release now. |
 | `quiet <seconds>` | Seconds between progress messages (minimum 1). Saved to the config. |
 | `silent` | Toggle progress messages. Saved to the config. |
+| `bossbar` | Toggle progress between the boss bar and chat (`progress_bossbar`). Saved to the config. |
 | `limit <cps>` | Cap chunks per second per task, `0` = unlimited. Saved to the config. |
 | `help [page]` | Command list, 8 per page. |
 | `world <name>` | Edit the selection. |

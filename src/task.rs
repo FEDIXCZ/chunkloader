@@ -278,6 +278,19 @@ pub fn set_update_interval(secs: u64) -> u64 {
     update_config(|c| c.update_interval = secs).update_interval
 }
 
+/// Flips `progress_bossbar` and returns the new value. Turning it off removes every bar at once.
+pub fn toggle_bossbar() -> bool {
+    let cur = config().progress_bossbar;
+    let on = update_config(|c| c.progress_bossbar = !cur).progress_bossbar;
+    if !on {
+        let worlds: Vec<String> = state().tasks.keys().cloned().collect();
+        for w in &worlds {
+            display::hide(w);
+        }
+    }
+    on
+}
+
 /// Flips `silent` and returns the new value.
 pub fn toggle_silent() -> bool {
     let cur = config().silent;

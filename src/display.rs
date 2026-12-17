@@ -79,8 +79,15 @@ pub async fn show(
     let Some((bar, epoch)) = taken else {
         return; // another update is running
     };
+    // Puts the bar back (or drops it after a `hide`) also when this update is cut short, so the
+    // slot never stays busy.
+    let mut slot = Taken {
+        world: world.to_string(),
+        epoch,
+        bar: None,
+    };
     // A new starter gets a new bar; dropping the old one removes it from the old starter.
-    let mut bar = match bar {
+    let bar = slot.bar.insert(match bar {
         Some(bar) if bar.owner == owner => bar,
         _ => Bar {
             bar: BossBar::new(
@@ -92,7 +99,7 @@ pub async fn show(
             shown: false,
             color,
         },
-    };
+    });
     let player = || {
         server.get_player_by_uuid(Uuid {
             high: owner.0,
@@ -103,13 +110,6 @@ pub async fn show(
         None => bar.shown = false,
         Some(p) => {
             let p_locale = p.get_locale();
-            if !bar.shown {
-                if let Some(old) = player() {
-                    bar.bar.remove_player(old).await;
-                }
-                bar.bar.add_player(p).await;
-                bar.shown = true;
-            }
             let lang = Lang::from_locale(&p_locale);
             bar.bar
                 .set_title(TextComponent::text(&title.render(lang)))
@@ -119,15 +119,36 @@ pub async fn show(
                 bar.bar.set_color(host_color(color)).await;
                 bar.color = color;
             }
+            if !bar.shown {
+                // Sent after title and health so the client gets the current state at once.
+                if let Some(old) = player() {
+                    bar.bar.remove_player(old).await;
+                }
+                bar.bar.add_player(p).await;
+                bar.shown = true;
+            }
         }
     }
-    BARS.with_borrow_mut(|b| {
-        if b.epochs.get(world).copied().unwrap_or(0) == epoch {
-            b.slots.insert(world.to_string(), Slot::Ready(bar));
-        } else {
-            b.slots.remove(world);
-        }
-    });
+}
+
+struct Taken {
+    world: String,
+    epoch: u64,
+    bar: Option<Bar>,
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let bar = self.bar.take();
+        BARS.with_borrow_mut(|b| match bar {
+            Some(bar) if b.epochs.get(&self.world).copied().unwrap_or(0) == self.epoch => {
+                b.slots.insert(self.world.clone(), Slot::Ready(bar));
+            }
+            _ => {
+                b.slots.remove(&self.world);
+            }
+        });
+    }
 }
 
 /// Removes the bar of `world` (task finished, paused or cancelled).
