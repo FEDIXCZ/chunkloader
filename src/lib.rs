@@ -13,16 +13,21 @@ pub mod limiter;
 pub mod model;
 pub mod progress;
 pub mod shape;
+pub mod update;
 
 #[cfg(target_family = "wasm")]
 mod commands;
 #[cfg(target_family = "wasm")]
 mod display;
 #[cfg(target_family = "wasm")]
+mod http;
+#[cfg(target_family = "wasm")]
 mod plugin;
 #[cfg(any(target_family = "wasm", test))]
 #[cfg_attr(all(test, not(target_family = "wasm")), allow(dead_code))]
 mod task;
+#[cfg(target_family = "wasm")]
+mod updater;
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod task_test_support;

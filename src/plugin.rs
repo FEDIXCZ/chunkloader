@@ -2,12 +2,13 @@
 
 use pumpkin_plugin_api::{
     Context, Plugin, PluginMetadata, Result,
+    host::event::EventPriority,
     host::permission::{Permission, PermissionDefault, PermissionLevel},
-    permissions::{FS_READ_DATA, FS_WRITE_DATA},
-    register_plugin,
+    permissions::{FS_READ_DATA, FS_WRITE_DATA, HTTP_OUTBOUND},
+    register_plugin, scheduler,
 };
 
-use crate::{commands, msg, task};
+use crate::{commands, msg, task, update, updater};
 
 struct ChunkLoader;
 
@@ -24,7 +25,11 @@ impl Plugin for ChunkLoader {
             description: "Pre-generates chunks, modelled on the Chunky plugin (GPL-3.0-or-later)"
                 .into(),
             dependencies: Vec::new(),
-            permissions: vec![FS_READ_DATA.into(), FS_WRITE_DATA.into()],
+            permissions: vec![
+                FS_READ_DATA.into(),
+                FS_WRITE_DATA.into(),
+                HTTP_OUTBOUND.into(),
+            ],
         }
     }
 
@@ -38,6 +43,18 @@ impl Plugin for ChunkLoader {
         context
             .register_command(commands::build(), commands::PERMISSION.into())
             .await;
+        context.register_permission(&Permission {
+            node: update::PERMISSION.into(),
+            description: "Get a notice when a new ChunkLoader version is out".into(),
+            default: PermissionDefault::Op(PermissionLevel::Two),
+            children: Vec::new(),
+        })?;
+        context.register_event_handler(updater::JoinNotice, EventPriority::Normal, false);
+        scheduler::schedule_repeating_task(
+            updater::FIRST_DELAY_TICKS,
+            updater::PERIOD_TICKS,
+            updater::check,
+        );
 
         task::init();
         task::reload_config();

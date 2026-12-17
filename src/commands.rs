@@ -59,6 +59,7 @@ enum Kind {
     Spawn,
     WorldBorder,
     Reload,
+    Update,
     Quiet,
     Silent,
     Limit,
@@ -368,6 +369,23 @@ impl Handler {
             Kind::Confirm => match task::confirm(&key) {
                 Ok(msg) => say(sender, lang, msg),
                 Err(e) => return Err(e),
+            },
+            Kind::Update => match crate::updater::fetch().await {
+                Ok(Some(release)) => {
+                    say(sender, lang, crate::update::notice(&release));
+                    if crate::update::record(Some(release)) {
+                        crate::updater::announce(server).await;
+                    }
+                }
+                Ok(None) => say(
+                    sender,
+                    lang,
+                    msg!(
+                        "[ChunkLoader] You are running the latest version ({0}).",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                ),
+                Err(e) => return Err(msg!("Update check failed: {0}", e)),
             },
             Kind::Reload => match task::reload_config() {
                 Some(w) => say(
@@ -703,6 +721,7 @@ pub fn build() -> Command {
     .then(leaf("spawn", Kind::Spawn))
     .then(leaf("worldborder", Kind::WorldBorder))
     .then(leaf("reload", Kind::Reload))
+    .then(leaf("update", Kind::Update))
     .then(quiet)
     .then(leaf("silent", Kind::Silent))
     .then(limit)

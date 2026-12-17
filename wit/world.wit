@@ -1,0 +1,7 @@
+// Outbound HTTP for the update check. The host links wasi:http@0.3.0 (wasmtime-wasi-http 51,
+// used by Pumpkin 0.3.0); deps/ are copied unchanged from that crate.
+package chunkloader:updates;
+
+world client {
+  import wasi:http/client@0.3.0;
+}

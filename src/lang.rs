@@ -418,6 +418,19 @@ static CS: &[(&str, &str)] = &[
         "[ChunkLoader] Loaded {0} saved task(s). Use /chunkloader continue to resume them.",
         "[ChunkLoader] Načteno uložených úloh: {0}. Pokračuj příkazem /chunkloader continue.",
     ),
+    (
+        "[ChunkLoader] Version {0} is available (this server runs {1}). Download: {2}",
+        "[ChunkLoader] Je dostupná verze {0} (server má {1}). Stažení: {2}",
+    ),
+    (
+        "[ChunkLoader] You are running the latest version ({0}).",
+        "[ChunkLoader] Máš nejnovější verzi ({0}).",
+    ),
+    (
+        "Update check failed: {0}",
+        "Kontrola aktualizací selhala: {0}",
+    ),
+    ("Check for a new version now", "Zkontrolovat novou verzi"),
     ("Start a generation task", "Spustit generování"),
     ("Pause tasks", "Pozastavit úlohy"),
     ("Resume paused tasks", "Pokračovat v pozastavených úlohách"),
@@ -515,6 +528,7 @@ mod tests {
             include_str!("progress.rs"),
             include_str!("help.rs"),
             include_str!("plugin.rs"),
+            include_str!("update.rs"),
         ] {
             let code = file.split("#[cfg(test)]").next().unwrap_or(file);
             for marker in ["msg!(", "tr_entry("] {

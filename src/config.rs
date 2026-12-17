@@ -58,6 +58,8 @@ pub struct Config {
     pub progress_bossbar: bool,
     /// Language of console replies and log lines. Players get their client language.
     pub language: Lang,
+    /// Ask GitHub once a day whether a newer release exists.
+    pub update_check: bool,
 }
 
 impl Config {
@@ -74,6 +76,7 @@ impl Config {
         players_online_rate_limit: 10,
         progress_bossbar: true,
         language: Lang::En,
+        update_check: true,
     };
 
     /// Chunks per second per task, 0 = unlimited, with the players-online rule applied.
@@ -142,6 +145,7 @@ impl Config {
                 .and_then(Value::as_str)
                 .and_then(Lang::from_code)
                 .unwrap_or(d.language),
+            update_check: flag("update_check", d.update_check),
         };
         (cfg.clamped(), None)
     }

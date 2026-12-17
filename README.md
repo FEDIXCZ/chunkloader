@@ -6,7 +6,7 @@ server, written in Rust.
 It reimplements the behaviour of [Chunky](https://github.com/pop4959/Chunky) (GPL-3.0). It is fresh
 code, not a port of the Java source. Licensed GPL-3.0-or-later, see `LICENSE`.
 
-Status: plugin scheduler regressions pass (109 tests). The disposable-world server regression
+Status: plugin scheduler regressions pass (112 tests). The disposable-world server regression
 passes on an unmodified Pumpkin server. Player/operator permissions with a real client are not yet
 checked.
 
@@ -18,7 +18,9 @@ plugins, so no special server build is needed. The plugin is built and tested ag
 commit `6f6321a824462476d958f854b29c11bf005e6993`. Older Pumpkin builds without the `plugin-v0_2`
 feature refuse the plugin.
 
-The plugin requests `fs.read.data` and `fs.write.data` to save tasks and configuration.
+The plugin requests `fs.read.data` and `fs.write.data` to save tasks and configuration, and
+`http.outbound` for the update check (see Update check). Without `http.outbound` everything else
+works and the check just fails quietly.
 
 ## Commands
 
@@ -33,6 +35,7 @@ All under `/chunkloader`, permission `chunkloader:command` (default: operators, 
 | `progress` | Print the state of every task (generate and trim). |
 | `trim [world] [shape] [centerX] [centerZ] [radius] [radiusZ] [inside\|outside]` | Delete generated chunks outside (default) or inside the selection. See Trim below. Needs `/chunkloader confirm`. |
 | `reload` | Reload `data/config.json`. |
+| `update` | Check GitHub for a newer release now. |
 | `quiet <seconds>` | Seconds between progress messages (minimum 1). Saved to the config. |
 | `silent` | Toggle progress messages. Saved to the config. |
 | `limit <cps>` | Cap chunks per second per task, `0` = unlimited. Saved to the config. |
@@ -136,6 +139,7 @@ default, unknown keys are ignored, invalid JSON logs a warning and uses the defa
 | `players_online` | `"ignore"` | `ignore`, `pause` or `slow` while players are online, see Players online. |
 | `players_online_rate_limit` | `10` | Chunks per second per task in `slow` mode, at least 1. |
 | `progress_bossbar` | `true` | Progress in a boss bar instead of chat messages. |
+| `update_check` | `true` | Ask GitHub once a day whether a newer release exists, see Update check. |
 | `language` | `"en"` | Language of console replies and log lines: `en` or `cs`. Players always get their client language (Czech for `cs_*` clients, English otherwise). |
 
 ## Trim
@@ -170,6 +174,19 @@ keyword wins. Select it first with `world <name>` and run `trim` without a world
 Radii are limited to 30000000 blocks on either axis.
 
 The `world` pattern refuses to start when the border diameter is above 100000 blocks.
+
+## Update check
+
+About 10 seconds after load and then once a day the plugin asks the GitHub API for the latest
+release of `FEDIXCZ/chunkloader` (`GET https://api.github.com/repos/FEDIXCZ/chunkloader/releases/latest`,
+one request, nothing about the server is sent besides the `ChunkLoader/<version>` user agent).
+Drafts and pre-releases are ignored. When the release tag (`v0.3.1` or `0.3.1`) is newer than the
+running version, the console gets a line with the version and the download link, and so does every
+player with the permission `chunkloader:update` (default: operators), right away and whenever they
+join. `/chunkloader update` checks at once and also reports when the version is current or the
+check failed. `update_check: false` turns the daily check off. GitHub allows 60 unauthenticated
+requests per hour per server IP, the check uses one a day. The HTTP client uses `wasi:http@0.3.0`
+(WIT in `wit/`, copied from the `wasmtime-wasi-http` version Pumpkin 0.3.0 links).
 
 ## Persistence
 
@@ -233,4 +250,6 @@ Linux builds with Linux builds. The real-server regression tests are kept outsid
   `src/confirm.rs` pending actions, `src/help.rs` help paging
 - `src/lang.rs` message templates and the Czech translations
 - `src/task.rs` scheduler, tested on the host through `src/task_test_support.rs`
-- `src/commands.rs`, `src/plugin.rs`, `src/display.rs` (boss bar) wasm-only glue
+- `src/update.rs` release JSON parsing and version comparison
+- `src/commands.rs`, `src/plugin.rs`, `src/display.rs` (boss bar), `src/http.rs` (wasi:http GET),
+  `src/updater.rs` (scheduled check, join notice) wasm-only glue

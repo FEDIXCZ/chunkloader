@@ -19,6 +19,8 @@ serde_json = "1"
 pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "6f6321a824462476d958f854b29c11bf005e6993" }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+# Same version as the SDK's, so both share one async runtime. Generates the wasi:http client.
+wit-bindgen = { version = "0.64.1", default-features = false, features = ["macros", "async"] }
 
 [dev-dependencies]
 tracing = { version = "0.1", default-features = false, features = ["std"] }

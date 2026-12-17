@@ -34,6 +34,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("silent", "Toggle progress messages"),
     ("limit <cps>", "Cap chunks per second, 0 = off"),
     ("reload", "Reload data/config.json"),
+    ("update", "Check for a new version now"),
     ("help [page]", "Show this list"),
 ];
 
