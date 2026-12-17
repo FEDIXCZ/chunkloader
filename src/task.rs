@@ -1,9 +1,11 @@
 //! Generation tasks and the scheduler pump that drives them.
 //!
 //! A command handler returns as soon as it has registered a task. The work itself runs from one
-//! repeating scheduler task (every server tick). Each run takes a batch of chunks per running
-//! task, awaits them concurrently, then returns. A `busy` flag stops a run from starting a second
-//! batch for a task whose previous batch is still suspended.
+//! repeating scheduler task (every server tick). Each run tops every running task up to its
+//! window of chunks in flight and awaits the new ones. Runs overlap: a slow chunk only holds its
+//! own slot, the next tick refills the slots that finished meanwhile. Every claimed chunk gets a
+//! sequence number, and only the contiguous prefix of finished chunks counts as processed, so a
+//! restart never skips a chunk that was still in flight or failed.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -16,17 +18,17 @@ use std::{
 
 #[cfg(all(test, not(target_family = "wasm")))]
 use crate::task_test_support::{Server, TextComponent, World, fs, scheduler, uuid::Uuid};
-use futures_util::future::join_all;
+use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
 #[cfg(target_family = "wasm")]
 use pumpkin_plugin_api::{Server, TextComponent, World, scheduler, uuid::Uuid};
 #[cfg(any(not(test), target_family = "wasm"))]
 use std::fs;
 
 use crate::{
-    config::Config,
+    config::{Config, PlayersOnline},
     confirm::Pending,
     iterator::{ChunkIterator, Pattern, csv_path, parse_csv, validate_csv_name},
-    limiter::TokenBucket,
+    limiter::{TokenBucket, throttle},
     model::{Selection, TaskKind, TaskSpec, TrimSpec, csv_fingerprint, decode_tasks, encode_tasks},
     progress::{Progress, format_duration},
     shape::Poly,
@@ -37,6 +39,10 @@ const LOG_INTERVAL_SECS: f64 = 5.0;
 const RETRY_INTERVAL_SECS: f64 = 10.0;
 /// Retry rounds before the remaining loaded chunks are given up as skipped (about 5 minutes).
 const MAX_RETRY_ROUNDS: u32 = 30;
+/// Seconds between lag throttle adjustments (and how long it holds back when the server lags).
+const THROTTLE_SECS: f64 = 1.0;
+const WAIT_PLAYERS: &str = "waiting while players are online";
+const WAIT_LAG: &str = "waiting for the server to catch up";
 /// Inside WASI the plugin data folder is preopened at the guest path `data`. The host path from
 /// `get_data_folder()` cannot be opened by the guest.
 const SAVE_FILE: &str = "data/tasks.json";
@@ -63,7 +69,25 @@ pub struct Task {
     bucket: TokenBucket,
     starter: Starter,
     paused: bool,
-    busy: bool,
+    /// Chunks claimed and not finished yet (scan) or the retry batch in flight.
+    inflight: usize,
+    /// Sequence number of the next claimed scan chunk.
+    next_seq: u64,
+    /// Claimed scan chunks past the processed prefix: `None` in flight, `Some(ok)` finished.
+    window_chunks: BTreeMap<u64, ((i32, i32), Option<bool>)>,
+    /// A chunk of the window failed: claim nothing more until the window drained.
+    failed: bool,
+    /// The iterator and the replay list are empty.
+    exhausted: bool,
+    /// Last chunk of the processed prefix, saved so concentric and spiral resume without a walk.
+    last_done: Option<(i32, i32)>,
+    /// Chunks in flight allowed by the lag throttle, at most `batch_size`.
+    window: usize,
+    next_throttle_check: f64,
+    /// No new chunks until this time (lag throttle backed off completely).
+    hold_until: f64,
+    /// Why the task waits although it is running (players online, lag), for the status line.
+    waiting: Option<&'static str>,
     cancel: Arc<AtomicBool>,
     started: f64,
     last_log: f64,
@@ -274,6 +298,11 @@ fn snapshot(st: &State) -> Vec<TaskSpec> {
             } else {
                 t.progress.processed()
             },
+            last: if t.held.is_some() {
+                t.spec.last
+            } else {
+                t.last_done
+            },
             retry: t.pending_list(),
             ..t.spec.clone()
         })
@@ -395,6 +424,7 @@ fn task_from(
     let processed = spec.processed.min(total);
     let keep_poly = spec.trim.and_then(|tr| tr.keep_region().poly());
     let retry = spec.retry.clone();
+    let spec_last = spec.last;
     let retrying =
         held.is_none() && spec.kind == TaskKind::Trim && processed >= total && !retry.is_empty();
     Task {
@@ -406,7 +436,16 @@ fn task_from(
         starter,
         spec,
         paused,
-        busy: false,
+        inflight: 0,
+        next_seq: 0,
+        window_chunks: BTreeMap::new(),
+        failed: false,
+        exhausted: false,
+        last_done: spec_last,
+        window: usize::MAX,
+        next_throttle_check: t,
+        hold_until: t,
+        waiting: None,
         cancel: Arc::new(AtomicBool::new(false)),
         started: t,
         last_log: t,
@@ -644,8 +683,9 @@ fn trim_counts(t: &Task) -> String {
 }
 
 fn progress_line(world: &str, t: &Task) -> String {
+    let waiting = t.waiting.map_or_else(String::new, |w| format!(" ({w})"));
     format!(
-        "[ChunkLoader] {} running for {world}. Processed: {} chunks ({:.2}%), ETA: {}, Rate: {:.1} cps, Current: {}, {}{}",
+        "[ChunkLoader] {} running for {world}{waiting}. Processed: {} chunks ({:.2}%), ETA: {}, Rate: {:.1} cps, Current: {}, {}{}",
         t.spec.kind.label(),
         t.progress.processed(),
         t.progress.percent(),
@@ -672,16 +712,15 @@ async fn pump(server: Server) {
     let ready: Vec<String> = state()
         .tasks
         .iter()
-        .filter(|(_, t)| !t.paused && !t.busy)
+        .filter(|(_, t)| !t.paused)
         .map(|(w, _)| w.clone())
         .collect();
-    for world in ready {
-        step(&server, &world).await;
-    }
+    // Worlds run side by side, a slow world does not hold up the others.
+    join_all(ready.iter().map(|world| step(&server, world))).await;
 }
 
 /// What happened to one chunk of a trim task.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Untouched,
     Deleted,
@@ -691,10 +730,14 @@ enum Outcome {
     Retry,
 }
 
+/// The work of one run: new scan chunks with their sequence numbers, or a retry batch.
+enum Work {
+    Scan(Vec<(u64, (i32, i32))>),
+    Retry(Vec<(i32, i32)>),
+}
+
 struct Claim {
-    batch: Vec<(i32, i32)>,
-    /// The batch comes from the retry list.
-    retrying: bool,
+    work: Work,
     cancel: Arc<AtomicBool>,
     only_existing: bool,
     force_load: bool,
@@ -718,127 +761,225 @@ fn world_missing(name: &str) {
     save(&st);
 }
 
+/// Applies the players-online rule and the lag throttle. Returns false when the task must not
+/// claim new chunks this tick.
+fn may_claim(task: &mut Task, cfg: &Config, players: u32, mspt: f64, t: f64) -> bool {
+    task.waiting = None;
+    let rate = cfg.effective_rate(players > 0);
+    if task.bucket.rate() != rate {
+        task.bucket.set_rate(rate, t);
+    }
+    if players > 0 && cfg.players_online == PlayersOnline::Pause {
+        task.waiting = Some(WAIT_PLAYERS);
+        return false;
+    }
+    if !cfg.auto_throttle {
+        task.window = cfg.batch_size;
+        return true;
+    }
+    task.window = task.window.min(cfg.batch_size);
+    if t >= task.next_throttle_check {
+        task.next_throttle_check = t + THROTTLE_SECS;
+        let (window, hold) = throttle(task.window, cfg.batch_size, mspt, cfg.max_mspt);
+        task.window = window;
+        if hold {
+            task.hold_until = t + THROTTLE_SECS;
+        }
+    }
+    if t < task.hold_until {
+        task.waiting = Some(WAIT_LAG);
+        return false;
+    }
+    true
+}
+
+/// Claims new work for the task under the state lock. `None` when there is nothing to start.
+fn claim(server: &Server, name: &str) -> Option<Claim> {
+    let (players, mspt) = (server.get_player_count(), server.get_mspt());
+    let mut st = state();
+    let cfg = st.config.clone();
+    let task = st.tasks.get_mut(name)?;
+    if task.paused || task.held.is_some() {
+        return None;
+    }
+    let t = now();
+    if !may_claim(task, &cfg, players, mspt, t) {
+        return None;
+    }
+    let work = if task.retrying {
+        if task.inflight > 0 || (task.retry_cursor == 0 && t < task.next_retry) {
+            return None; // a round is running, or wait for the next round
+        }
+        let granted = task.bucket.grant(t, task.window);
+        if granted == 0 {
+            return None;
+        }
+        let end = (task.retry_cursor + granted).min(task.retry.len());
+        let batch = task.retry[task.retry_cursor..end].to_vec();
+        task.bucket.take(batch.len());
+        task.inflight = batch.len();
+        Work::Retry(batch)
+    } else {
+        if task.failed {
+            return None; // wait until the window drained, then pause
+        }
+        let free = task.window.saturating_sub(task.inflight);
+        let granted = task.bucket.grant(t, free);
+        if granted == 0 {
+            return None; // window full or rate limited, try again next tick
+        }
+        let replayed = granted.min(task.replay.len());
+        let mut chunks: Vec<(i32, i32)> = task.replay.drain(..replayed).collect();
+        chunks.extend(task.iter.by_ref().take(granted - replayed));
+        if chunks.len() < granted {
+            task.exhausted = true;
+        }
+        if chunks.is_empty() && task.inflight > 0 {
+            return None; // the last chunks are in flight, their run finishes the task
+        }
+        task.bucket.take(chunks.len());
+        task.inflight += chunks.len();
+        let numbered = chunks
+            .into_iter()
+            .map(|chunk| {
+                let seq = task.next_seq;
+                task.next_seq += 1;
+                task.window_chunks.insert(seq, (chunk, None));
+                (seq, chunk)
+            })
+            .collect();
+        Work::Scan(numbered)
+    };
+    Some(Claim {
+        work,
+        cancel: Arc::clone(&task.cancel),
+        only_existing: task.spec.only_existing,
+        force_load: cfg.force_load_existing_chunks,
+        trim: task.spec.trim.map(|tr| (tr, task.keep_poly)),
+    })
+}
+
+/// The task the claim belongs to, unless it was cancelled (and maybe replaced) meanwhile.
+fn own_task<'a>(st: &'a mut State, name: &str, cancel: &Arc<AtomicBool>) -> Option<&'a mut Task> {
+    st.tasks
+        .get_mut(name)
+        .filter(|task| Arc::ptr_eq(&task.cancel, cancel))
+}
+
+/// Records one finished scan chunk and moves the processed prefix forward.
+fn record_scan(task: &mut Task, seq: u64, ok: bool, outcome: Outcome, t: f64) {
+    task.inflight = task.inflight.saturating_sub(1);
+    let Some(entry) = task.window_chunks.get_mut(&seq) else {
+        return;
+    };
+    entry.1 = Some(ok);
+    let chunk = entry.0;
+    task.current = chunk;
+    match outcome {
+        Outcome::Deleted => task.deleted += 1,
+        Outcome::Skipped => task.skipped += 1,
+        Outcome::Retry => task.retry.push(chunk),
+        Outcome::Untouched => {}
+    }
+    if !ok {
+        task.failed = true;
+    }
+    let mut advanced = 0;
+    while let Some(first) = task.window_chunks.first_entry() {
+        if first.get().1 != Some(true) {
+            break;
+        }
+        task.last_done = Some(first.remove().0);
+        advanced += 1;
+    }
+    if advanced > 0 {
+        let processed = task.progress.processed() + advanced;
+        task.progress.record(t, processed);
+    }
+}
+
+/// Runs a scan claim. Every chunk is recorded as soon as it finishes, so its slot is free for the
+/// next tick while slower chunks of the same claim are still loading.
+async fn run_scan(world: &World, name: &str, claim: &Claim, chunks: &[(u64, (i32, i32))]) {
+    let Claim {
+        cancel,
+        only_existing,
+        force_load,
+        trim,
+        ..
+    } = claim;
+    let mut running: FuturesUnordered<_> = chunks
+        .iter()
+        .map(|&(seq, (x, z))| async move {
+            if let Some((spec, poly)) = trim {
+                let outcome = trim_chunk(world, cancel, spec, poly.as_ref(), x, z).await;
+                (seq, true, outcome)
+            } else {
+                let ok = generate(world, cancel, *only_existing, *force_load, x, z).await;
+                (seq, ok, Outcome::Untouched)
+            }
+        })
+        .collect();
+    while let Some((seq, ok, outcome)) = running.next().await {
+        let mut st = state();
+        let Some(task) = own_task(&mut st, name, cancel) else {
+            return; // cancelled while the chunks were in flight
+        };
+        record_scan(task, seq, ok, outcome, now());
+    }
+}
+
+async fn run_retry(world: &World, claim: &Claim, batch: &[(i32, i32)]) -> Vec<Outcome> {
+    let spec = claim.trim.as_ref().map(|(spec, _)| spec);
+    join_all(
+        batch
+            .iter()
+            .map(|&(x, z)| retry_chunk(world, &claim.cancel, spec, x, z)),
+    )
+    .await
+}
+
 async fn step(server: &Server, name: &str) {
     let Some(world) = server.get_world_by_name(name) else {
         world_missing(name);
         return;
     };
-    // Claim a batch under the lock, then release it before awaiting anything.
-    let claim = {
-        let mut st = state();
-        let batch_size = st.config.batch_size;
-        let force_load = st.config.force_load_existing_chunks;
-        let Some(task) = st.tasks.get_mut(name) else {
-            return;
-        };
-        if task.paused || task.busy {
-            return;
-        }
-        let t = now();
-        let (batch, retrying) = if task.retrying {
-            if task.retry_cursor == 0 && t < task.next_retry {
-                return; // wait for the next round
-            }
-            let granted = task.bucket.grant(t, batch_size);
-            if granted == 0 {
-                return;
-            }
-            let end = (task.retry_cursor + granted).min(task.retry.len());
-            let batch = task.retry[task.retry_cursor..end].to_vec();
-            task.bucket.take(batch.len());
-            (batch, true)
-        } else {
-            let granted = task.bucket.grant(t, batch_size);
-            if granted == 0 {
-                return; // rate limited, try again next tick
-            }
-            let replayed = granted.min(task.replay.len());
-            let mut batch: Vec<(i32, i32)> = task.replay.drain(..replayed).collect();
-            batch.extend(task.iter.by_ref().take(granted - replayed));
-            task.bucket.take(batch.len());
-            (batch, false)
-        };
-        task.busy = true;
-        Claim {
-            batch,
-            retrying,
-            cancel: Arc::clone(&task.cancel),
-            only_existing: task.spec.only_existing,
-            force_load,
-            trim: task.spec.trim.map(|tr| (tr, task.keep_poly)),
-        }
+    // Claim under the lock, then release it before awaiting anything.
+    let Some(claim) = claim(server, name) else {
+        return;
     };
-    let Claim {
-        batch,
-        retrying,
-        cancel,
-        only_existing,
-        force_load,
-        trim,
-    } = claim;
-
-    let (mut deleted, mut skipped) = (0u64, 0u64);
-    let mut again: Vec<(i32, i32)> = Vec::new();
-    let mut completed = batch.len();
-    if !batch.is_empty() {
-        let outcomes = if retrying {
-            Some(
-                join_all(batch.iter().map(|&(x, z)| {
-                    retry_chunk(&world, &cancel, trim.as_ref().map(|(spec, _)| spec), x, z)
-                }))
-                .await,
-            )
-        } else if let Some((spec, poly)) = &trim {
-            Some(
-                join_all(
-                    batch
-                        .iter()
-                        .map(|&(x, z)| trim_chunk(&world, &cancel, spec, poly.as_ref(), x, z)),
-                )
-                .await,
-            )
-        } else {
-            let results = join_all(
-                batch
-                    .iter()
-                    .map(|&(x, z)| generate(&world, &cancel, only_existing, force_load, x, z)),
-            )
-            .await;
-            completed = results.iter().position(|ok| !ok).unwrap_or(batch.len());
+    let retried = match &claim.work {
+        Work::Scan(chunks) => {
+            run_scan(&world, name, &claim, chunks).await;
             None
-        };
-        for (o, &chunk) in outcomes.into_iter().flatten().zip(&batch) {
-            match o {
-                Outcome::Deleted => deleted += 1,
-                Outcome::Skipped => skipped += 1,
-                Outcome::Retry => again.push(chunk),
-                Outcome::Untouched => {}
-            }
         }
-    }
+        Work::Retry(batch) => Some(run_retry(&world, &claim, batch).await),
+    };
 
     let (finished_line, message, starter) = {
         let mut st = state();
         let (silent, interval) = (st.config.silent, st.config.update_interval as f64);
-        let Some(task) = st.tasks.get_mut(name) else {
-            return; // cancelled while the batch was in flight
+        let Some(task) = own_task(&mut st, name, &claim.cancel) else {
+            return; // cancelled while the chunks were in flight
         };
-        if !Arc::ptr_eq(&task.cancel, &cancel) {
-            return; // cancelled and replaced by a new task while the batch was in flight
-        }
-        task.busy = false;
-        task.deleted += deleted;
-        task.skipped += skipped;
-        if let Some(&current) = batch.get(completed).or_else(|| batch.last()) {
-            task.current = current;
-        }
         let t = now();
         let starter = task.starter;
         let is_trim = task.spec.kind == TaskKind::Trim;
         let mut finish = false;
         let mut notice = None;
-        if retrying {
-            task.retry_next.extend(again);
+        if let (Some(outcomes), Work::Retry(batch)) = (retried, &claim.work) {
+            task.inflight = 0;
+            for (o, &chunk) in outcomes.into_iter().zip(batch) {
+                match o {
+                    Outcome::Deleted => task.deleted += 1,
+                    Outcome::Skipped => task.skipped += 1,
+                    Outcome::Retry => task.retry_next.push(chunk),
+                    Outcome::Untouched => {}
+                }
+            }
+            if let Some(&last) = batch.last() {
+                task.current = last;
+            }
             task.retry_cursor += batch.len();
             if task.retry_cursor >= task.retry.len() {
                 task.retry = std::mem::take(&mut task.retry_next);
@@ -847,37 +988,41 @@ async fn step(server: &Server, name: &str) {
                 task.next_retry = t + RETRY_INTERVAL_SECS;
                 finish = task.retry.is_empty() || task.retry_round >= MAX_RETRY_ROUNDS;
             }
-        } else {
-            task.retry.extend(again);
-            let processed = task.progress.processed() + completed as u64;
-            task.progress.record(t, processed);
-            if completed < batch.len() {
-                // Later concurrent loads may have succeeded, but only the contiguous prefix is
-                // safe to persist. Replaying the suffix also preserves the original CSV list.
-                for &chunk in batch[completed..].iter().rev() {
-                    task.replay.push_front(chunk);
-                }
-                task.paused = true;
+        } else if task.inflight == 0 && task.failed {
+            // Later chunks may have succeeded, but only the contiguous prefix is safe to persist.
+            // Replaying the rest keeps the original order (and the original csv list).
+            let window = std::mem::take(&mut task.window_chunks);
+            if let Some((chunk, _)) = window.values().find(|(_, ok)| *ok == Some(false)) {
+                task.current = *chunk;
+            }
+            for (chunk, _) in window.into_values().rev() {
+                task.replay.push_front(chunk);
+            }
+            task.failed = false;
+            task.exhausted = false;
+            task.paused = true;
+            notice = Some(format!(
+                "[ChunkLoader] Task paused for {name}: could not load chunk {}, {}. Progress is saved. Use /chunkloader continue to retry.",
+                task.current.0, task.current.1
+            ));
+        } else if task.inflight == 0
+            && task.window_chunks.is_empty()
+            && task.replay.is_empty()
+            && (task.exhausted || task.progress.processed() >= task.progress.total())
+        {
+            if is_trim && !task.retry.is_empty() {
+                task.retrying = true;
+                task.retry_cursor = 0;
+                task.retry_round = 0;
+                task.next_retry = t + RETRY_INTERVAL_SECS;
                 notice = Some(format!(
-                    "[ChunkLoader] Task paused for {name}: could not load chunk {}, {}. Progress is saved. Use /chunkloader continue to retry.",
-                    task.current.0, task.current.1
+                    "[ChunkLoader] Trim scan finished for {name}. Retrying {} loaded chunk(s) every {RETRY_INTERVAL_SECS:.0} s, up to {MAX_RETRY_ROUNDS} rounds.",
+                    task.retry.len()
                 ));
-            } else if batch.is_empty() || processed >= task.progress.total() {
-                if is_trim && !task.retry.is_empty() {
-                    task.retrying = true;
-                    task.retry_cursor = 0;
-                    task.retry_round = 0;
-                    task.next_retry = t + RETRY_INTERVAL_SECS;
-                    notice = Some(format!(
-                        "[ChunkLoader] Trim scan finished for {name}. Retrying {} loaded chunk(s) every {RETRY_INTERVAL_SECS:.0} s, up to {MAX_RETRY_ROUNDS} rounds.",
-                        task.retry.len()
-                    ));
-                } else {
-                    finish = true;
-                }
+            } else {
+                finish = true;
             }
         }
-
         if finish {
             // Chunks that stayed loaded through every round count as skipped.
             let skipped_total = task.skipped + task.pending() as u64;

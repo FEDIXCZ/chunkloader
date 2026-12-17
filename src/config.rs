@@ -5,6 +5,29 @@ use serde_json::Value;
 
 pub const MAX_BATCH: usize = 256;
 
+/// What running tasks do while players are online.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlayersOnline {
+    /// Run as usual.
+    Ignore,
+    /// Start no new chunks until the server is empty.
+    Pause,
+    /// Cap the rate at `players_online_rate_limit`.
+    Slow,
+}
+
+impl PlayersOnline {
+    fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "ignore" | "off" => Some(Self::Ignore),
+            "pause" => Some(Self::Pause),
+            "slow" => Some(Self::Slow),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Config {
     /// Saved tasks resume on their own when the plugin loads.
@@ -19,6 +42,15 @@ pub struct Config {
     pub batch_size: usize,
     /// Chunks per second per task, 0 = unlimited.
     pub rate_limit: u32,
+    /// Shrink the chunks in flight while the server tick takes longer than `max_mspt`.
+    pub auto_throttle: bool,
+    /// Milliseconds per tick above which the throttle backs off, 10..=1000.
+    pub max_mspt: u32,
+    pub players_online: PlayersOnline,
+    /// Chunks per second per task while players are online in `slow` mode, at least 1.
+    pub players_online_rate_limit: u32,
+    /// Show progress to the starter in a boss bar instead of chat messages.
+    pub progress_bossbar: bool,
 }
 
 impl Config {
@@ -29,7 +61,23 @@ impl Config {
         update_interval: 1,
         batch_size: 32,
         rate_limit: 0,
+        auto_throttle: true,
+        max_mspt: 40,
+        players_online: PlayersOnline::Ignore,
+        players_online_rate_limit: 10,
+        progress_bossbar: true,
     };
+
+    /// Chunks per second per task, 0 = unlimited, with the players-online rule applied.
+    pub fn effective_rate(&self, players_online: bool) -> u32 {
+        if !(players_online && self.players_online == PlayersOnline::Slow) {
+            return self.rate_limit;
+        }
+        match self.rate_limit {
+            0 => self.players_online_rate_limit,
+            r => r.min(self.players_online_rate_limit),
+        }
+    }
 
     /// Parses config text. Missing or wrongly typed keys fall back to defaults, unknown keys are
     /// ignored and out-of-range numbers are clamped. Invalid JSON gives the defaults and a warning.
@@ -68,6 +116,16 @@ impl Config {
                 .map_or(d.update_interval, |v| v.max(1.0) as u64),
             batch_size: num("batch_size").map_or(d.batch_size, |v| v as usize),
             rate_limit: num("rate_limit").map_or(d.rate_limit, |v| v.max(0.0) as u32),
+            auto_throttle: flag("auto_throttle", d.auto_throttle),
+            max_mspt: num("max_mspt").map_or(d.max_mspt, |v| v.max(0.0) as u32),
+            players_online: obj
+                .get("players_online")
+                .and_then(Value::as_str)
+                .and_then(PlayersOnline::parse)
+                .unwrap_or(d.players_online),
+            players_online_rate_limit: num("players_online_rate_limit")
+                .map_or(d.players_online_rate_limit, |v| v.max(0.0) as u32),
+            progress_bossbar: flag("progress_bossbar", d.progress_bossbar),
         };
         (cfg.clamped(), None)
     }
@@ -76,6 +134,8 @@ impl Config {
     pub fn clamped(mut self) -> Self {
         self.update_interval = self.update_interval.max(1);
         self.batch_size = self.batch_size.clamp(1, MAX_BATCH);
+        self.max_mspt = self.max_mspt.clamp(10, 1000);
+        self.players_online_rate_limit = self.players_online_rate_limit.max(1);
         self
     }
 
@@ -139,11 +199,41 @@ mod tests {
     }
 
     #[test]
+    fn players_online_and_throttle_keys() {
+        let (c, _) = Config::parse(
+            r#"{"players_online":"SLOW","players_online_rate_limit":0,"max_mspt":3,"auto_throttle":false}"#,
+        );
+        assert_eq!(c.players_online, PlayersOnline::Slow);
+        assert_eq!((c.players_online_rate_limit, c.max_mspt), (1, 10));
+        assert!(!c.auto_throttle);
+        let (c, _) = Config::parse(r#"{"players_online":"sometimes"}"#);
+        assert_eq!(c.players_online, PlayersOnline::Ignore);
+    }
+
+    #[test]
+    fn slow_mode_caps_the_rate_only_with_players_online() {
+        let mut c = Config {
+            players_online: PlayersOnline::Slow,
+            players_online_rate_limit: 10,
+            ..Config::DEFAULT
+        };
+        assert_eq!((c.effective_rate(false), c.effective_rate(true)), (0, 10));
+        c.rate_limit = 5;
+        assert_eq!((c.effective_rate(false), c.effective_rate(true)), (5, 5));
+        c.rate_limit = 50;
+        assert_eq!(c.effective_rate(true), 10);
+        c.players_online = PlayersOnline::Pause;
+        assert_eq!(c.effective_rate(true), 50);
+    }
+
+    #[test]
     fn encode_roundtrips() {
         let c = Config {
             silent: true,
             rate_limit: 7,
             update_interval: 9,
+            players_online: PlayersOnline::Pause,
+            progress_bossbar: false,
             ..Config::DEFAULT
         };
         assert_eq!(Config::parse(&c.encode()), (c, None));

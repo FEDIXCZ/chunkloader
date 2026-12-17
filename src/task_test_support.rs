@@ -52,6 +52,8 @@ pub struct Host {
     pub loads: Vec<(i32, i32, bool)>,
     pub deletes: Vec<(i32, i32)>,
     pub messages: Vec<String>,
+    pub players: u32,
+    pub mspt: f64,
 }
 
 #[derive(Clone, Default)]
@@ -87,6 +89,12 @@ pub struct Server(pub World);
 impl Server {
     pub fn get_world_by_name(&self, _: &str) -> Option<World> {
         Some(self.0.clone())
+    }
+    pub fn get_player_count(&self) -> u32 {
+        self.0.0.lock().unwrap().players
+    }
+    pub fn get_mspt(&self) -> f64 {
+        self.0.0.lock().unwrap().mspt
     }
     pub fn get_player_by_uuid(&self, id: uuid::Uuid) -> Option<Player> {
         let _ = (id.high, id.low);

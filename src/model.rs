@@ -210,6 +210,7 @@ impl Selection {
             retry: Vec::new(),
             csv_len: None,
             csv_hash: None,
+            last: None,
         }
     }
 }
@@ -240,6 +241,10 @@ pub struct TaskSpec {
     /// Length and hash of the csv list when the task started, see [`csv_fingerprint`].
     pub csv_len: Option<u64>,
     pub csv_hash: Option<u64>,
+    /// Last chunk of the processed prefix. Concentric and spiral tasks resume right after it
+    /// instead of walking every processed position again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last: Option<(i32, i32)>,
 }
 
 #[derive(Deserialize)]
@@ -267,6 +272,8 @@ struct RawTaskSpec {
     csv_len: Option<u64>,
     #[serde(default)]
     csv_hash: Option<u64>,
+    #[serde(default)]
+    last: Option<(i32, i32)>,
 }
 
 impl From<RawTaskSpec> for TaskSpec {
@@ -287,6 +294,7 @@ impl From<RawTaskSpec> for TaskSpec {
             retry: r.retry,
             csv_len: r.csv_len,
             csv_hash: r.csv_hash,
+            last: r.last,
         }
     }
 }
@@ -309,6 +317,12 @@ impl TaskSpec {
             (Pattern::Csv, list) => ChunkIterator::from_list(list.unwrap_or_default()),
             _ => ChunkIterator::new(self.region(), self.pattern),
         };
+        if self.processed > 0
+            && let Some(last) = self.last
+            && let Some(resumed) = it.clone().resume_after(last)
+        {
+            return resumed;
+        }
         it.skip_first(self.processed)
     }
 

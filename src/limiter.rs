@@ -17,6 +17,11 @@ impl TokenBucket {
         }
     }
 
+    /// Chunks per second, 0 = unlimited.
+    pub fn rate(&self) -> u32 {
+        self.rate as u32
+    }
+
     pub fn set_rate(&mut self, rate: u32, now: f64) {
         self.refill(now);
         self.rate = f64::from(rate);
@@ -55,6 +60,24 @@ impl TokenBucket {
     /// Chunks to start this tick: the smaller of the batch size and the available tokens.
     pub fn grant(&mut self, now: f64, batch: usize) -> usize {
         self.available(now).min(batch)
+    }
+}
+
+/// One step of the lag throttle: the chunks in flight a task may have next, from the current
+/// window, the configured batch size and the server's milliseconds per tick. Above `max_mspt`
+/// the window halves, below 80 % of it the window grows by an eighth of the batch. The second
+/// value asks to hold back new chunks for a moment: the window is already 1 and the tick is
+/// more than 25 % over the limit.
+pub fn throttle(window: usize, batch: usize, mspt: f64, max_mspt: u32) -> (usize, bool) {
+    let max = f64::from(max_mspt);
+    let window = window.clamp(1, batch.max(1));
+    if mspt > max {
+        let hold = window == 1 && mspt > max * 1.25;
+        ((window / 2).max(1), hold)
+    } else if mspt < max * 0.8 {
+        ((window + (batch / 8).max(1)).min(batch.max(1)), false)
+    } else {
+        (window, false)
     }
 }
 
@@ -115,5 +138,17 @@ mod tests {
         let mut b = TokenBucket::new(10, 5.0);
         assert_eq!(b.grant(4.0, 32), 0);
         assert_eq!(b.grant(5.5, 32), 5);
+    }
+
+    #[test]
+    fn throttle_backs_off_and_recovers() {
+        assert_eq!(throttle(32, 32, 60.0, 40), (16, false));
+        assert_eq!(throttle(1, 32, 45.0, 40), (1, false));
+        assert_eq!(throttle(1, 32, 60.0, 40), (1, true));
+        assert_eq!(throttle(16, 32, 35.0, 40), (16, false));
+        assert_eq!(throttle(16, 32, 10.0, 40), (20, false));
+        assert_eq!(throttle(30, 32, 10.0, 40), (32, false));
+        assert_eq!(throttle(usize::MAX, 32, 10.0, 40), (32, false));
+        assert_eq!(throttle(1, 1, 10.0, 40), (1, false));
     }
 }

@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 
 /// Samples older than this many seconds are dropped from the rate window.
 pub const WINDOW_SECS: f64 = 30.0;
+const MERGE_SECS: f64 = 0.25;
 
 #[derive(Clone, Debug)]
 pub struct Progress {
@@ -36,6 +37,12 @@ impl Progress {
     /// Records the new processed count at time `now`.
     pub fn record(&mut self, now: f64, processed: u64) {
         self.processed = processed;
+        // Chunks finish one by one; samples closer than this are merged to keep the window small.
+        let n = self.samples.len();
+        if n >= 2 && now - self.samples[n - 2].0 < MERGE_SECS {
+            self.samples[n - 1] = (now, processed);
+            return;
+        }
         self.samples.push_back((now, processed));
         while self.samples.len() > 2 {
             match self.samples.front() {

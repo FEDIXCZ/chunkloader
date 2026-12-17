@@ -156,6 +156,7 @@ fn generation_load_modes_report_none_as_failure_but_keep_intentional_skips() {
 #[test]
 fn trim_scan_tokens_are_not_reset_when_entering_retry_phase() {
     let _guard = setup();
+    state().config.rate_limit = 1;
     let mut s = spec();
     s.radius_x = 0;
     s.kind = TaskKind::Trim;
@@ -202,6 +203,7 @@ fn damaged_trim_save_without_spec_never_deletes_retries() {
 #[test]
 fn trim_retries_spend_same_rate_bucket_as_scan() {
     let _guard = setup();
+    state().config.rate_limit = 1;
     let mut s = spec();
     s.kind = TaskKind::Trim;
     s.trim = Some(trim(None));
@@ -362,4 +364,97 @@ fn csv_generation_failure_replays_original_list_and_preserves_held_reload_checks
     assert_eq!(resume(Some("world"), None).0, 1);
     tick(&server);
     assert!(!has_task("world"));
+}
+
+#[test]
+fn players_online_pause_starts_nothing_until_the_server_is_empty() {
+    let _guard = setup();
+    state().config.players_online = PlayersOnline::Pause;
+    state()
+        .tasks
+        .insert("world".into(), new_task(spec(), None, false, now(), None, 0));
+    let server = server();
+    server.0.0.lock().unwrap().players = 1;
+    tick(&server);
+    assert!(server.0.0.lock().unwrap().loads.is_empty());
+    assert_eq!(state().tasks["world"].waiting, Some(WAIT_PLAYERS));
+    assert!(status_lines()[0].contains(WAIT_PLAYERS));
+    server.0.0.lock().unwrap().players = 0;
+    tick(&server);
+    assert!(!has_task("world"));
+}
+
+#[test]
+fn players_online_slow_caps_the_task_rate() {
+    let _guard = setup();
+    state().config.players_online = PlayersOnline::Slow;
+    state().config.players_online_rate_limit = 3;
+    state()
+        .tasks
+        .insert("world".into(), new_task(spec(), None, false, now(), None, 0));
+    let server = server();
+    server.0.0.lock().unwrap().players = 2;
+    tick(&server);
+    assert_eq!(state().tasks["world"].bucket.rate(), 3);
+    server.0.0.lock().unwrap().players = 0;
+    tick(&server);
+    assert!(!has_task("world"));
+}
+
+#[test]
+fn lag_throttle_shrinks_the_window_and_holds_back() {
+    let _guard = setup();
+    state().config.batch_size = 4;
+    let mut s = spec();
+    s.radius_x = 20;
+    state()
+        .tasks
+        .insert("world".into(), new_task(s, None, false, now(), None, 0));
+    let server = server();
+    server.0.0.lock().unwrap().mspt = 200.0;
+    tick(&server);
+    assert_eq!(state().tasks["world"].window, 2);
+    assert_eq!(server.0.0.lock().unwrap().loads.len(), 2);
+    for _ in 0..2 {
+        state().tasks.get_mut("world").unwrap().next_throttle_check = 0.0;
+        tick(&server);
+    }
+    let task = &state().tasks["world"];
+    assert_eq!(task.window, 1);
+    assert_eq!(task.waiting, Some(WAIT_LAG));
+}
+
+#[test]
+fn spiral_restart_resumes_after_the_saved_last_chunk() {
+    let _guard = setup();
+    state().config.batch_size = 5;
+    let mut s = spec();
+    s.pattern = Pattern::Spiral;
+    s.shape = crate::shape::Shape::Square;
+    s.radius_x = 2;
+    s.radius_z = 2;
+    let all: Vec<_> = s.iterator().collect();
+    start(s, None, None).unwrap();
+    let server = server();
+    tick(&server);
+    shutdown();
+    let saved = read_saved();
+    assert_eq!(saved[0].processed, 5);
+    assert_eq!(saved[0].last, Some(all[4]));
+    state().tasks.clear();
+    assert_eq!(load_saved(), 1);
+    assert_eq!(resume(Some("world"), None).0, 1);
+    state().config.batch_size = 256;
+    tick(&server);
+    assert!(!has_task("world"));
+    let loads: Vec<_> = server
+        .0
+        .0
+        .lock()
+        .unwrap()
+        .loads
+        .iter()
+        .map(|&(x, z, _)| (x, z))
+        .collect();
+    assert_eq!(loads, all);
 }
