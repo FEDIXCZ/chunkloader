@@ -378,8 +378,8 @@ fn players_online_pause_starts_nothing_until_the_server_is_empty() {
     server.0.0.lock().unwrap().players = 1;
     tick(&server);
     assert!(server.0.0.lock().unwrap().loads.is_empty());
-    assert_eq!(state().tasks["world"].waiting, Some(WAIT_PLAYERS));
-    assert!(status_lines()[0].contains(WAIT_PLAYERS));
+    assert_eq!(state().tasks["world"].waiting, Some(Wait::Players));
+    assert!(status_lines()[0].contains("waiting while players are online"));
     server.0.0.lock().unwrap().players = 0;
     tick(&server);
     assert!(!has_task("world"));
@@ -423,7 +423,7 @@ fn lag_throttle_shrinks_the_window_and_holds_back() {
     }
     let task = &state().tasks["world"];
     assert_eq!(task.window, 1);
-    assert_eq!(task.waiting, Some(WAIT_LAG));
+    assert_eq!(task.waiting, Some(Wait::Lag));
 }
 
 #[test]

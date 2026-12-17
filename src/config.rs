@@ -3,6 +3,11 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::{
+    lang::{Lang, Msg},
+    msg,
+};
+
 pub const MAX_BATCH: usize = 256;
 
 /// What running tasks do while players are online.
@@ -51,6 +56,8 @@ pub struct Config {
     pub players_online_rate_limit: u32,
     /// Show progress to the starter in a boss bar instead of chat messages.
     pub progress_bossbar: bool,
+    /// Language of console replies and log lines. Players get their client language.
+    pub language: Lang,
 }
 
 impl Config {
@@ -66,6 +73,7 @@ impl Config {
         players_online: PlayersOnline::Ignore,
         players_online_rate_limit: 10,
         progress_bossbar: true,
+        language: Lang::En,
     };
 
     /// Chunks per second per task, 0 = unlimited, with the players-online rule applied.
@@ -81,20 +89,23 @@ impl Config {
 
     /// Parses config text. Missing or wrongly typed keys fall back to defaults, unknown keys are
     /// ignored and out-of-range numbers are clamped. Invalid JSON gives the defaults and a warning.
-    pub fn parse(text: &str) -> (Self, Option<String>) {
+    pub fn parse(text: &str) -> (Self, Option<Msg>) {
         let value: Value = match serde_json::from_str(text) {
             Ok(v) => v,
             Err(e) => {
                 return (
                     Self::DEFAULT,
-                    Some(format!("config is not valid JSON ({e}), using defaults")),
+                    Some(msg!(
+                        "config is not valid JSON ({0}), using defaults",
+                        e.to_string()
+                    )),
                 );
             }
         };
         let Some(obj) = value.as_object() else {
             return (
                 Self::DEFAULT,
-                Some("config is not a JSON object, using defaults".to_string()),
+                Some(msg!("config is not a JSON object, using defaults")),
             );
         };
         let d = Self::DEFAULT;
@@ -126,6 +137,11 @@ impl Config {
             players_online_rate_limit: num("players_online_rate_limit")
                 .map_or(d.players_online_rate_limit, |v| v.max(0.0) as u32),
             progress_bossbar: flag("progress_bossbar", d.progress_bossbar),
+            language: obj
+                .get("language")
+                .and_then(Value::as_str)
+                .and_then(Lang::from_code)
+                .unwrap_or(d.language),
         };
         (cfg.clamped(), None)
     }
@@ -234,6 +250,7 @@ mod tests {
             update_interval: 9,
             players_online: PlayersOnline::Pause,
             progress_bossbar: false,
+            language: Lang::Cs,
             ..Config::DEFAULT
         };
         assert_eq!(Config::parse(&c.encode()), (c, None));

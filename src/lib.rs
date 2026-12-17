@@ -8,6 +8,7 @@ pub mod config;
 pub mod confirm;
 pub mod help;
 pub mod iterator;
+pub mod lang;
 pub mod limiter;
 pub mod model;
 pub mod progress;

@@ -4,7 +4,11 @@ use std::{collections::HashSet, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::shape::{Poly, Region};
+use crate::{
+    lang::Msg,
+    msg,
+    shape::{Poly, Region},
+};
 
 /// Chunks per region side (a region file holds 32 x 32 chunks).
 const REGION: i64 = 32;
@@ -48,7 +52,7 @@ impl Pattern {
 }
 
 impl FromStr for Pattern {
-    type Err = String;
+    type Err = Msg;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
@@ -60,8 +64,9 @@ impl FromStr for Pattern {
             "region" => Ok(Self::Region),
             "csv" => Ok(Self::Csv),
             "world" => Ok(Self::World),
-            other => Err(format!(
-                "unknown pattern '{other}', expected one of: {}",
+            other => Err(msg!(
+                "unknown pattern '{0}', expected one of: {1}",
+                other,
                 Self::ALL_NAMES
             )),
         }
@@ -72,27 +77,29 @@ impl FromStr for Pattern {
 pub fn parse_pattern_args(
     name: &str,
     value: Option<&str>,
-) -> Result<(Pattern, Option<String>), String> {
+) -> Result<(Pattern, Option<String>), Msg> {
     let pattern: Pattern = name.parse()?;
     if pattern == Pattern::Csv {
-        let file = value.ok_or("pattern csv needs a file name: pattern csv <name>")?;
+        let file =
+            value.ok_or_else(|| msg!("pattern csv needs a file name: pattern csv <name>"))?;
         validate_csv_name(file)?;
         Ok((pattern, Some(file.to_string())))
     } else if value.is_some() {
-        Err(format!("pattern {} takes no value", pattern.name()))
+        Err(msg!("pattern {0} takes no value", pattern.name()))
     } else {
         Ok((pattern, None))
     }
 }
 
 /// Rejects names that could leave the data folder.
-pub fn validate_csv_name(name: &str) -> Result<(), String> {
+pub fn validate_csv_name(name: &str) -> Result<(), Msg> {
     if name.is_empty() {
-        return Err("CSV file name is empty".into());
+        return Err(msg!("CSV file name is empty"));
     }
     if name.contains('/') || name.contains('\\') || name.contains("..") || name.contains(':') {
-        return Err(format!(
-            "invalid CSV file name '{name}': must not contain /, \\, : or .."
+        return Err(msg!(
+            "invalid CSV file name '{0}': must not contain /, \\, : or ..",
+            name
         ));
     }
     Ok(())
@@ -105,7 +112,7 @@ pub fn csv_path(name: &str) -> String {
 
 /// Parses `x,z` chunk lines. Blank lines and lines starting with `#` are ignored, duplicates
 /// are dropped (first occurrence wins).
-pub fn parse_csv(text: &str) -> Result<Vec<(i32, i32)>, String> {
+pub fn parse_csv(text: &str) -> Result<Vec<(i32, i32)>, Msg> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (i, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
@@ -114,9 +121,10 @@ pub fn parse_csv(text: &str) -> Result<Vec<(i32, i32)>, String> {
             continue;
         }
         let bad = || {
-            format!(
-                "line {}: expected 'x,z' chunk coordinates, got '{line}'",
-                i + 1
+            msg!(
+                "line {0}: expected 'x,z' chunk coordinates, got '{1}'",
+                i + 1,
+                line
             )
         };
         let (a, b) = line.split_once(',').ok_or_else(bad)?;
@@ -1023,8 +1031,13 @@ mod tests {
     #[test]
     fn csv_parser_reports_line_numbers() {
         let err = parse_csv("1,2\n# c\n\nabc\n").unwrap_err();
-        assert!(err.starts_with("line 4:"), "{err}");
-        assert!(parse_csv("1,2\n3\n").unwrap_err().starts_with("line 2:"));
+        assert!(err.to_string().starts_with("line 4:"), "{err}");
+        assert!(
+            parse_csv("1,2\n3\n")
+                .unwrap_err()
+                .to_string()
+                .starts_with("line 2:")
+        );
         assert!(parse_csv("1,2,3\n").is_err());
         assert!(parse_csv("1,99999999999\n").is_err());
     }

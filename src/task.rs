@@ -30,8 +30,10 @@ use crate::{
     config::{Config, PlayersOnline},
     confirm::Pending,
     iterator::{ChunkIterator, Pattern, csv_path, parse_csv, validate_csv_name},
+    lang::{Lang, Msg},
     limiter::{TokenBucket, throttle},
     model::{Selection, TaskKind, TaskSpec, TrimSpec, csv_fingerprint, decode_tasks, encode_tasks},
+    msg,
     progress::{Progress, format_duration},
     shape::Poly,
 };
@@ -43,8 +45,22 @@ const RETRY_INTERVAL_SECS: f64 = 10.0;
 const MAX_RETRY_ROUNDS: u32 = 30;
 /// Seconds between lag throttle adjustments (and how long it holds back when the server lags).
 const THROTTLE_SECS: f64 = 1.0;
-const WAIT_PLAYERS: &str = "waiting while players are online";
-const WAIT_LAG: &str = "waiting for the server to catch up";
+
+/// Why a running task starts no new chunks right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    Players,
+    Lag,
+}
+
+impl Wait {
+    fn msg(self) -> Msg {
+        match self {
+            Self::Players => msg!("waiting while players are online"),
+            Self::Lag => msg!("waiting for the server to catch up"),
+        }
+    }
+}
 /// Inside WASI the plugin data folder is preopened at the guest path `data`. The host path from
 /// `get_data_folder()` cannot be opened by the guest.
 const SAVE_FILE: &str = "data/tasks.json";
@@ -89,7 +105,7 @@ pub struct Task {
     /// No new chunks until this time (lag throttle backed off completely).
     hold_until: f64,
     /// Why the task waits although it is running (players online, lag), for the status line.
-    waiting: Option<&'static str>,
+    waiting: Option<Wait>,
     cancel: Arc<AtomicBool>,
     started: f64,
     last_log: f64,
@@ -107,7 +123,7 @@ pub struct Task {
     /// The scan is done and only the retry rounds are left.
     retrying: bool,
     /// Why the task cannot run (csv unreadable or changed). Its saved progress is kept as is.
-    held: Option<String>,
+    held: Option<Msg>,
 }
 
 impl Task {
@@ -139,6 +155,26 @@ static STATE: Mutex<State> = Mutex::new(State {
     pending: Pending::new(),
 });
 static EPOCH: OnceLock<Instant> = OnceLock::new();
+/// Language of console replies and log lines (`language` in the config), kept outside the state
+/// lock so messages can be rendered while it is held.
+static LOG_LANG: AtomicBool = AtomicBool::new(false);
+
+/// The configured console and log language.
+pub fn log_lang() -> Lang {
+    if LOG_LANG.load(Ordering::Relaxed) {
+        Lang::Cs
+    } else {
+        Lang::En
+    }
+}
+
+fn log_info(m: &Msg) {
+    tracing::info!("{}", m.render(log_lang()));
+}
+
+fn log_warn(m: &Msg) {
+    tracing::warn!("{}", m.render(log_lang()));
+}
 
 fn state() -> MutexGuard<'static, State> {
     STATE
@@ -170,6 +206,7 @@ fn apply_config(st: &mut State, cfg: Config) {
     for task in st.tasks.values_mut() {
         task.bucket.set_rate(cfg.rate_limit, t);
     }
+    LOG_LANG.store(cfg.language == Lang::Cs, Ordering::Relaxed);
     st.config = cfg;
 }
 
@@ -188,7 +225,7 @@ fn write_config(cfg: &Config) {
 
 /// Reads `data/config.json`. A missing file is created with the defaults. Returns a warning for
 /// unusable content.
-pub fn reload_config() -> Option<String> {
+pub fn reload_config() -> Option<Msg> {
     let (cfg, warning) = match fs::read_to_string(CONFIG_FILE) {
         Ok(text) => Config::parse(&text),
         Err(_) => {
@@ -197,7 +234,7 @@ pub fn reload_config() -> Option<String> {
         }
     };
     if let Some(w) = &warning {
-        tracing::warn!("[ChunkLoader] {CONFIG_FILE}: {w}");
+        tracing::warn!("[ChunkLoader] {CONFIG_FILE}: {}", w.render(log_lang()));
     }
     apply_config(&mut state(), cfg);
     warning
@@ -237,19 +274,23 @@ fn take_pending(key: &str) -> Option<Action> {
     state().pending.take(key, now())
 }
 
-/// Runs the sender's pending action. The text is the reply.
-pub fn confirm(key: &str) -> Result<String, String> {
+/// Runs the sender's pending action. The message is the reply.
+pub fn confirm(key: &str) -> Result<Msg, Msg> {
     match take_pending(key) {
-        None => Err("Nothing to confirm. A confirmation expires after 30 seconds.".to_string()),
+        None => Err(msg!(
+            "Nothing to confirm. A confirmation expires after 30 seconds."
+        )),
         Some(Action::Cancel(world)) => match cancel(world.as_deref()) {
-            0 => Err("No tasks to cancel.".to_string()),
-            n => Ok(format!("[ChunkLoader] Cancelled {n} task(s).")),
+            0 => Err(msg!("No tasks to cancel.")),
+            n => Ok(msg!("[ChunkLoader] Cancelled {0} task(s).", n)),
         },
         Some(Action::Trim(spec, starter)) => {
             let world = spec.world.clone();
             let total = start(*spec, None, starter)?;
-            Ok(format!(
-                "[ChunkLoader] Trim started for {world} ({total} chunks to scan)."
+            Ok(msg!(
+                "[ChunkLoader] Trim started for {0} ({1} chunks to scan).",
+                world,
+                total
             ))
         }
     }
@@ -263,11 +304,12 @@ pub fn init() {
 }
 
 /// Reads and parses `data/<name>.csv` into a deduplicated chunk list.
-pub fn read_csv(name: &str) -> Result<Vec<(i32, i32)>, String> {
+pub fn read_csv(name: &str) -> Result<Vec<(i32, i32)>, Msg> {
     validate_csv_name(name)?;
     let path = csv_path(name);
-    let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    parse_csv(&text).map_err(|e| format!("{path}: {e}"))
+    let text = fs::read_to_string(&path)
+        .map_err(|e| msg!("cannot read {0}: {1}", &path, e.to_string()))?;
+    parse_csv(&text).map_err(|e| msg!("{0}: {1}", &path, e))
 }
 
 fn read_saved() -> Vec<TaskSpec> {
@@ -316,18 +358,22 @@ fn save(st: &State) {
 }
 
 /// Reads the csv list of a saved task and checks it against the fingerprint taken at start.
-fn load_csv_checked(spec: &TaskSpec, name: &str) -> Result<Vec<(i32, i32)>, String> {
+fn load_csv_checked(spec: &TaskSpec, name: &str) -> Result<Vec<(i32, i32)>, Msg> {
     let list = read_csv(name)?;
     if let (Some(len), Some(hash)) = (spec.csv_len, spec.csv_hash)
         && csv_fingerprint(&list) != (len, hash)
     {
-        return Err(format!("{} changed since the task started", csv_path(name)));
+        return Err(msg!("{0} changed since the task started", csv_path(name)));
     }
     Ok(list)
 }
 
 /// Shown for a saved trim that carries the removed inhabited filter. Such a task never runs.
-const LEGACY_FILTER_MSG: &str = "This trim was saved with an inhabited filter, which this version no longer supports. Cancel it with /chunkloader cancel <world>.";
+fn legacy_filter_msg() -> Msg {
+    msg!(
+        "This trim was saved with an inhabited filter, which this version no longer supports. Cancel it with /chunkloader cancel <world>."
+    )
+}
 
 fn is_legacy(spec: &TaskSpec) -> bool {
     spec.trim.as_ref().is_some_and(TrimSpec::has_legacy_filter)
@@ -347,23 +393,25 @@ pub fn load_saved() -> usize {
             continue;
         }
         let task = if spec.trim.as_ref().is_some_and(TrimSpec::has_legacy_filter) {
-            tracing::warn!(
-                "[ChunkLoader] task for {} stays paused and saved: {LEGACY_FILTER_MSG}",
-                spec.world
-            );
-            held_task(spec, LEGACY_FILTER_MSG.to_string(), t, rate)
+            log_warn(&msg!(
+                "[ChunkLoader] Task for {0} stays paused and saved: {1}",
+                &spec.world,
+                legacy_filter_msg()
+            ));
+            held_task(spec, legacy_filter_msg(), t, rate)
         } else if spec.pattern == Pattern::Csv {
             let loaded = match spec.csv.clone() {
                 Some(name) => load_csv_checked(&spec, &name),
-                None => Err("no csv file name saved".to_string()),
+                None => Err(msg!("no csv file name saved")),
             };
             match loaded {
                 Ok(list) => new_task(spec, Some(list), paused, t, None, rate),
                 Err(e) => {
-                    tracing::warn!(
-                        "[ChunkLoader] task for {} stays paused and saved: {e}",
-                        spec.world
-                    );
+                    log_warn(&msg!(
+                        "[ChunkLoader] Task for {0} stays paused and saved: {1}",
+                        &spec.world,
+                        &e
+                    ));
                     held_task(spec, e, t, rate)
                 }
             }
@@ -406,7 +454,7 @@ fn new_task(
 }
 
 /// A paused task that cannot run until its csv file is readable and unchanged again.
-fn held_task(spec: TaskSpec, why: String, t: f64, rate: u32) -> Task {
+fn held_task(spec: TaskSpec, why: Msg, t: f64, rate: u32) -> Task {
     let total = spec.csv_len.unwrap_or(0);
     let iter = ChunkIterator::from_list(Vec::new());
     task_from(spec, iter, total, true, t, None, rate, Some(why))
@@ -421,7 +469,7 @@ fn task_from(
     t: f64,
     starter: Starter,
     rate: u32,
-    held: Option<String>,
+    held: Option<Msg>,
 ) -> Task {
     let processed = spec.processed.min(total);
     let keep_poly = spec.trim.and_then(|tr| tr.keep_region().poly());
@@ -493,20 +541,21 @@ pub fn has_task(world: &str) -> bool {
     state().tasks.contains_key(world)
 }
 
+pub fn already_present(world: &str) -> Msg {
+    msg!("A task is already present for {0}. Cancel it first.", world)
+}
+
 /// Starts a task and returns its total chunk count, or reports why it cannot start.
 pub fn start(
     mut spec: TaskSpec,
     csv: Option<Vec<(i32, i32)>>,
     starter: Starter,
-) -> Result<u64, String> {
+) -> Result<u64, Msg> {
     if has_task(&spec.world) {
-        return Err(format!(
-            "A task is already present for {}. Cancel it first.",
-            spec.world
-        ));
+        return Err(already_present(&spec.world));
     }
     if spec.trim.as_ref().is_some_and(TrimSpec::has_legacy_filter) {
-        return Err(LEGACY_FILTER_MSG.to_string());
+        return Err(legacy_filter_msg());
     }
     if let Some(list) = &csv {
         let (len, hash) = csv_fingerprint(list);
@@ -519,10 +568,7 @@ pub fn start(
     let total = task.progress.total();
     let mut st = state();
     if st.tasks.contains_key(&task.spec.world) {
-        return Err(format!(
-            "A task is already present for {}. Cancel it first.",
-            task.spec.world
-        ));
+        return Err(already_present(&task.spec.world));
     }
     st.tasks.insert(task.spec.world.clone(), task);
     ensure_pump(&mut st);
@@ -548,7 +594,7 @@ pub fn pause(world: Option<&str>) -> usize {
 
 /// Resumes paused tasks (all, or one world). Returns how many were resumed and a message for
 /// each task that stays paused because its csv file cannot be read or changed.
-pub fn resume(world: Option<&str>, starter: Starter) -> (usize, Vec<String>) {
+pub fn resume(world: Option<&str>, starter: Starter) -> (usize, Vec<Msg>) {
     // Held tasks reload their csv list first, outside the state lock.
     let held: Vec<(String, TaskSpec)> = state()
         .tasks
@@ -556,11 +602,11 @@ pub fn resume(world: Option<&str>, starter: Starter) -> (usize, Vec<String>) {
         .filter(|(n, t)| t.paused && t.held.is_some() && !is_legacy(&t.spec) && selected(world, n))
         .map(|(n, t)| (n.clone(), t.spec.clone()))
         .collect();
-    let mut reloaded: BTreeMap<String, Result<ChunkIterator, String>> = BTreeMap::new();
+    let mut reloaded: BTreeMap<String, Result<ChunkIterator, Msg>> = BTreeMap::new();
     for (name, spec) in held {
         let result = match spec.csv.as_deref() {
             Some(csv) => load_csv_checked(&spec, csv).map(|list| spec.iterator_with(Some(list))),
-            None => Err("no csv file name saved".to_string()),
+            None => Err(msg!("no csv file name saved")),
         };
         reloaded.insert(name, result);
     }
@@ -574,8 +620,10 @@ pub fn resume(world: Option<&str>, starter: Starter) -> (usize, Vec<String>) {
             continue;
         }
         if is_legacy(&task.spec) {
-            refused.push(format!(
-                "[ChunkLoader] Task for {name} stays paused: {LEGACY_FILTER_MSG}"
+            refused.push(msg!(
+                "[ChunkLoader] Task for {0} stays paused: {1}",
+                name,
+                legacy_filter_msg()
             ));
             continue;
         }
@@ -590,12 +638,11 @@ pub fn resume(world: Option<&str>, starter: Starter) -> (usize, Vec<String>) {
                 other => {
                     let why = match other {
                         Some(Err(e)) => e,
-                        _ => "csv list not reloaded".to_string(),
+                        _ => msg!("csv list not reloaded"),
                     };
-                    tracing::warn!("[ChunkLoader] not resuming {name}: {why}");
-                    refused.push(format!(
-                        "[ChunkLoader] Task for {name} stays paused: {why}."
-                    ));
+                    let line = msg!("[ChunkLoader] Task for {0} stays paused: {1}", name, &why);
+                    log_warn(&line);
+                    refused.push(line);
                     task.held = Some(why);
                     continue;
                 }
@@ -650,21 +697,27 @@ pub fn shutdown() {
     save(&st);
 }
 
-pub fn status_lines() -> Vec<String> {
+pub fn status_lines() -> Vec<Msg> {
     state()
         .tasks
         .iter()
         .map(|(world, t)| {
             if t.paused {
-                format!(
-                    "[ChunkLoader] {} paused for {world}. Processed: {} chunks ({:.2}%), Current: {}, {}{}",
-                    t.spec.kind.label(),
+                let held = t
+                    .held
+                    .as_ref()
+                    .map_or_else(|| Msg::text(""), |h| msg!(" ({0})", h));
+                msg!(
+                    "[ChunkLoader] {0} paused for {1}. Processed: {2} chunks ({3}%), Current: {4}, {5}{6}{7}",
+                    kind_msg(t.spec.kind),
+                    world,
                     t.progress.processed(),
-                    t.progress.percent(),
+                    format!("{:.2}", t.progress.percent()),
                     t.current.0,
                     t.current.1,
                     trim_counts(t),
-                ) + &t.held.as_ref().map_or_else(String::new, |h| format!(" ({h})"))
+                    held,
+                )
             } else {
                 progress_line(world, t)
             }
@@ -672,30 +725,49 @@ pub fn status_lines() -> Vec<String> {
         .collect()
 }
 
-fn trim_counts(t: &Task) -> String {
-    if t.spec.kind == TaskKind::Trim {
-        let retry = match t.pending() {
-            0 => String::new(),
-            n => format!(
-                ", Retrying: {n} (round {}/{MAX_RETRY_ROUNDS})",
-                t.retry_round + 1
-            ),
-        };
-        format!(", Deleted: {}, Skipped: {}{retry}", t.deleted, t.skipped)
-    } else {
-        String::new()
+fn kind_msg(kind: TaskKind) -> Msg {
+    match kind {
+        TaskKind::Generate => msg!("Task"),
+        TaskKind::Trim => msg!("Trim"),
     }
 }
 
-fn progress_line(world: &str, t: &Task) -> String {
-    let waiting = t.waiting.map_or_else(String::new, |w| format!(" ({w})"));
-    format!(
-        "[ChunkLoader] {} running for {world}{waiting}. Processed: {} chunks ({:.2}%), ETA: {}, Rate: {:.1} cps, Current: {}, {}{}",
-        t.spec.kind.label(),
+fn trim_counts(t: &Task) -> Msg {
+    if t.spec.kind != TaskKind::Trim {
+        return Msg::text("");
+    }
+    let retry = match t.pending() {
+        0 => Msg::text(""),
+        n => msg!(
+            ", Retrying: {0} (round {1}/{2})",
+            n,
+            t.retry_round + 1,
+            MAX_RETRY_ROUNDS
+        ),
+    };
+    msg!(
+        ", Deleted: {0}, Skipped: {1}{2}",
+        t.deleted,
+        t.skipped,
+        retry
+    )
+}
+
+fn waiting_msg(t: &Task) -> Msg {
+    t.waiting
+        .map_or_else(|| Msg::text(""), |w| msg!(" ({0})", w.msg()))
+}
+
+fn progress_line(world: &str, t: &Task) -> Msg {
+    msg!(
+        "[ChunkLoader] {0} running for {1}{2}. Processed: {3} chunks ({4}%), ETA: {5}, Rate: {6} cps, Current: {7}, {8}{9}",
+        kind_msg(t.spec.kind),
+        world,
+        waiting_msg(t),
         t.progress.processed(),
-        t.progress.percent(),
-        t.progress.eta_text(),
-        t.progress.rate(),
+        format!("{:.2}", t.progress.percent()),
+        t.progress.eta_msg(),
+        format!("{:.1}", t.progress.rate()),
         t.current.0,
         t.current.1,
         trim_counts(t),
@@ -704,12 +776,13 @@ fn progress_line(world: &str, t: &Task) -> String {
 
 // ---------------------------------------------------------------------- pump
 
-/// Sends a line to the starting player when they are online.
-fn tell(server: &Server, starter: Starter, line: &str) {
+/// Sends a message to the starting player, in their language, when they are online.
+fn tell(server: &Server, starter: Starter, line: &Msg) {
     if let Some((high, low)) = starter
         && let Some(player) = server.get_player_by_uuid(Uuid { high, low })
     {
-        player.send_system_message(TextComponent::text(line), false);
+        let lang = Lang::from_locale(&player.get_locale());
+        player.send_system_message(TextComponent::text(&line.render(lang)), false);
     }
 }
 
@@ -760,9 +833,10 @@ fn world_missing(name: &str) {
     }
     task.paused = true;
     display::hide(name);
-    tracing::warn!(
-        "[ChunkLoader] World '{name}' is not loaded, its task is paused and stays saved. Use /chunkloader continue once the world is back."
-    );
+    log_warn(&msg!(
+        "[ChunkLoader] World '{0}' is not loaded, its task is paused and stays saved. Use /chunkloader continue once the world is back.",
+        name
+    ));
     stop_pump_if_idle(&mut st);
     save(&st);
 }
@@ -776,7 +850,7 @@ fn may_claim(task: &mut Task, cfg: &Config, players: u32, mspt: f64, t: f64) -> 
         task.bucket.set_rate(rate, t);
     }
     if players > 0 && cfg.players_online == PlayersOnline::Pause {
-        task.waiting = Some(WAIT_PLAYERS);
+        task.waiting = Some(Wait::Players);
         return false;
     }
     if !cfg.auto_throttle {
@@ -793,7 +867,7 @@ fn may_claim(task: &mut Task, cfg: &Config, players: u32, mspt: f64, t: f64) -> 
         }
     }
     if t < task.hold_until {
-        task.waiting = Some(WAIT_LAG);
+        task.waiting = Some(Wait::Lag);
         return false;
     }
     true
@@ -1008,9 +1082,11 @@ async fn step(server: &Server, name: &str) {
             task.failed = false;
             task.exhausted = false;
             task.paused = true;
-            notice = Some(format!(
-                "[ChunkLoader] Task paused for {name}: could not load chunk {}, {}. Progress is saved. Use /chunkloader continue to retry.",
-                task.current.0, task.current.1
+            notice = Some(msg!(
+                "[ChunkLoader] Task paused for {0}: could not load chunk {1}, {2}. Progress is saved. Use /chunkloader continue to retry.",
+                name,
+                task.current.0,
+                task.current.1
             ));
         } else if task.inflight == 0
             && task.window_chunks.is_empty()
@@ -1022,9 +1098,12 @@ async fn step(server: &Server, name: &str) {
                 task.retry_cursor = 0;
                 task.retry_round = 0;
                 task.next_retry = t + RETRY_INTERVAL_SECS;
-                notice = Some(format!(
-                    "[ChunkLoader] Trim scan finished for {name}. Retrying {} loaded chunk(s) every {RETRY_INTERVAL_SECS:.0} s, up to {MAX_RETRY_ROUNDS} rounds.",
-                    task.retry.len()
+                notice = Some(msg!(
+                    "[ChunkLoader] Trim scan finished for {0}. Retrying {1} loaded chunk(s) every {2} s, up to {3} rounds.",
+                    name,
+                    task.retry.len(),
+                    format!("{RETRY_INTERVAL_SECS:.0}"),
+                    MAX_RETRY_ROUNDS
                 ));
             } else {
                 finish = true;
@@ -1034,15 +1113,22 @@ async fn step(server: &Server, name: &str) {
             // Chunks that stayed loaded through every round count as skipped.
             let skipped_total = task.skipped + task.pending() as u64;
             let extra = if is_trim {
-                format!(", Deleted: {}, Skipped: {skipped_total}", task.deleted)
+                msg!(
+                    ", Deleted: {0}, Skipped: {1}{2}",
+                    task.deleted,
+                    skipped_total,
+                    ""
+                )
             } else {
-                String::new()
+                Msg::text("")
             };
-            let what = if is_trim { "Trim" } else { "Task" };
-            let line = format!(
-                "[ChunkLoader] {what} finished for {name}. Processed: {} chunks ({:.2}%){extra}, Total time: {}",
+            let line = msg!(
+                "[ChunkLoader] {0} finished for {1}. Processed: {2} chunks ({3}%){4}, Total time: {5}",
+                kind_msg(task.spec.kind),
+                name,
                 task.progress.processed(),
-                task.progress.percent(),
+                format!("{:.2}", task.progress.percent()),
+                extra,
                 format_duration((t - task.started).max(0.0) as u64),
             );
             st.tasks.remove(name);
@@ -1074,7 +1160,7 @@ async fn step(server: &Server, name: &str) {
             }
             if log_now {
                 if !silent {
-                    tracing::info!("{}", progress_line(name, task));
+                    log_info(&progress_line(name, task));
                 }
                 save(&st);
             }
@@ -1085,7 +1171,7 @@ async fn step(server: &Server, name: &str) {
         if ended {
             display::hide(name);
         }
-        tracing::info!("{line}");
+        log_info(&line);
         tell(server, starter, &line);
     }
     match message {
@@ -1102,18 +1188,19 @@ async fn step(server: &Server, name: &str) {
 
 /// A periodic progress update for the starter.
 enum Update {
-    Chat(String),
-    Bar(f32, String),
+    Chat(Msg),
+    Bar(f32, Msg),
 }
 
 /// Boss bar text: world, percent, ETA and rate, and why the task waits.
-fn bar_title(world: &str, t: &Task) -> String {
-    let waiting = t.waiting.map_or_else(String::new, |w| format!(" ({w})"));
-    format!(
-        "ChunkLoader {world}: {:.1}% | ETA {} | {:.0} cps{waiting}",
-        t.progress.percent(),
-        t.progress.eta_text(),
-        t.progress.rate(),
+fn bar_title(world: &str, t: &Task) -> Msg {
+    msg!(
+        "ChunkLoader {0}: {1}% | ETA {2} | {3} cps{4}",
+        world,
+        format!("{:.1}", t.progress.percent()),
+        t.progress.eta_msg(),
+        format!("{:.0}", t.progress.rate()),
+        waiting_msg(t),
     )
 }
 

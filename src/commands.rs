@@ -13,7 +13,9 @@ use pumpkin_plugin_api::{
 use crate::{
     help,
     iterator::{Pattern, parse_pattern_args},
+    lang::{Lang, Msg},
     model::{MAX_RADIUS_BLOCKS, Selection, TaskKind, TrimSpec, check_border, check_radius},
+    msg,
     shape::Shape,
     task::{self, Action, CONSOLE_KEY, Starter},
 };
@@ -66,30 +68,38 @@ enum Kind {
 
 struct Handler(Kind);
 
-fn fail(msg: impl AsRef<str>) -> CommandError {
-    CommandError::CommandFailed(TextComponent::text(msg.as_ref()))
+/// Error replies are messages until the handler renders them for the sender.
+fn fail(m: Msg) -> Msg {
+    m
 }
 
-fn say(sender: &CommandSender, msg: impl AsRef<str>) {
-    sender.send_message(TextComponent::text(msg.as_ref()));
+fn say(sender: &CommandSender, lang: Lang, m: impl Into<Msg>) {
+    sender.send_message(TextComponent::text(&m.into().render(lang)));
 }
 
-fn text_arg(args: &ConsumedArgs, key: &str) -> Result<String, CommandError> {
+/// Players get their client language, the console the configured one.
+fn sender_lang(sender: &CommandSender) -> Lang {
+    sender
+        .as_player()
+        .map_or_else(task::log_lang, |p| Lang::from_locale(&p.get_locale()))
+}
+
+fn text_arg(args: &ConsumedArgs, key: &str) -> Result<String, Msg> {
     match args.get_value(key) {
         Arg::Simple(s) | Arg::Msg(s) => Ok(s),
-        _ => Err(fail(format!("Missing argument '{key}'."))),
+        _ => Err(msg!("Missing argument '{0}'.", key)),
     }
 }
 
-fn int_arg(args: &ConsumedArgs, key: &str) -> Result<i32, CommandError> {
+fn int_arg(args: &ConsumedArgs, key: &str) -> Result<i32, Msg> {
     match args.get_value(key) {
         Arg::Num(Ok(Number::Int32(v))) => Ok(v),
-        Arg::Num(Ok(Number::Int64(v))) => i32::try_from(v).map_err(|_| fail("Number too large.")),
-        _ => Err(fail(format!("Missing or invalid number '{key}'."))),
+        Arg::Num(Ok(Number::Int64(v))) => i32::try_from(v).map_err(|_| msg!("Number too large.")),
+        _ => Err(msg!("Missing or invalid number '{0}'.", key)),
     }
 }
 
-fn parse<T: std::str::FromStr<Err = String>>(s: &str) -> Result<T, CommandError> {
+fn parse<T: std::str::FromStr<Err = Msg>>(s: &str) -> Result<T, Msg> {
     s.parse().map_err(fail)
 }
 
@@ -105,11 +115,7 @@ fn who(sender: &CommandSender) -> (String, Starter) {
 }
 
 /// The world a command applies to: the selection, else the sender's world, else the first world.
-fn resolve_world(
-    server: &Server,
-    sender: &CommandSender,
-    key: &str,
-) -> Result<String, CommandError> {
+fn resolve_world(server: &Server, sender: &CommandSender, key: &str) -> Result<String, Msg> {
     if let Some(w) = task::selection(key).world {
         return Ok(w);
     }
@@ -120,14 +126,18 @@ fn resolve_world(
         .get_all_worlds()
         .first()
         .map(|w| w.get_name())
-        .ok_or_else(|| fail("No worlds are loaded."))
+        .ok_or_else(|| msg!("No worlds are loaded."))
 }
 
-fn require_world(server: &Server, name: &str) -> Result<(), CommandError> {
+fn not_found(world: &str) -> Msg {
+    msg!("World '{0}' not found.", world)
+}
+
+fn require_world(server: &Server, name: &str) -> Result<(), Msg> {
     server
         .get_world_by_name(name)
         .map(|_| ())
-        .ok_or_else(|| fail(format!("World '{name}' not found.")))
+        .ok_or_else(|| not_found(name))
 }
 
 /// Applies the leading `start`/`trim` arguments to the sender's selection.
@@ -136,7 +146,7 @@ fn apply_selection_args(
     depth: u8,
     args: &ConsumedArgs,
     server: &Server,
-) -> Result<(), CommandError> {
+) -> Result<(), Msg> {
     if depth >= 1 {
         let world = text_arg(args, "world")?;
         require_world(server, &world)?;
@@ -172,7 +182,7 @@ fn optional_world(
     server: &Server,
     args: &ConsumedArgs,
     given: bool,
-) -> Result<Option<String>, CommandError> {
+) -> Result<Option<String>, Msg> {
     if !given {
         return Ok(None);
     }
@@ -188,12 +198,27 @@ impl CommandHandler for Handler {
         server: Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        let (key, starter) = who(&sender);
+        let lang = sender_lang(&sender);
+        self.run(&sender, &server, &args, lang)
+            .await
+            .map_err(|m| CommandError::CommandFailed(TextComponent::text(&m.render(lang))))
+    }
+}
+
+impl Handler {
+    async fn run(
+        &self,
+        sender: &CommandSender,
+        server: &Server,
+        args: &ConsumedArgs,
+        lang: Lang,
+    ) -> Result<i32, Msg> {
+        let (key, starter) = who(sender);
         match self.0 {
             Kind::Start(depth) => {
-                apply_selection_args(&key, depth, &args, &server)?;
-                let world = resolve_world(&server, &sender, &key)?;
-                require_world(&server, &world)?;
+                apply_selection_args(&key, depth, args, server)?;
+                let world = resolve_world(server, sender, &key)?;
+                require_world(server, &world)?;
                 let sel = task::selection(&key);
                 let mut spec = sel.to_spec(world.clone());
                 let mut csv = None;
@@ -202,13 +227,13 @@ impl CommandHandler for Handler {
                         let name = sel
                             .csv
                             .as_deref()
-                            .ok_or_else(|| fail("Pattern csv needs a file name."))?;
+                            .ok_or_else(|| msg!("Pattern csv needs a file name."))?;
                         csv = Some(task::read_csv(name).map_err(fail)?);
                     }
                     Pattern::World => {
                         let w = server
                             .get_world_by_name(&world)
-                            .ok_or_else(|| fail(format!("World '{world}' not found.")))?;
+                            .ok_or_else(|| not_found(&world))?;
                         let border = w.get_world_border();
                         check_border(border.get_diameter()).map_err(fail)?;
                         spec.apply_world_border(
@@ -221,25 +246,26 @@ impl CommandHandler for Handler {
                 }
                 let total = task::start(spec, csv, starter).map_err(fail)?;
                 say(
-                    &sender,
-                    format!(
-                        "[ChunkLoader] Task started for {world} at {}, {} with a radius of {} ({total} chunks, {} {}).",
+                    sender,
+                    lang,
+                    msg!(
+                        "[ChunkLoader] Task started for {0} at {1}, {2} with a radius of {3} ({4} chunks, {5} {6}).",
+                        &world,
                         sel.center_x,
                         sel.center_z,
                         sel.radius_text(),
+                        total,
                         sel.shape.name(),
                         sel.pattern.name()
                     ),
                 );
             }
             Kind::Trim(t) => {
-                apply_selection_args(&key, t.depth, &args, &server)?;
-                let world = resolve_world(&server, &sender, &key)?;
-                require_world(&server, &world)?;
+                apply_selection_args(&key, t.depth, args, server)?;
+                let world = resolve_world(server, sender, &key)?;
+                require_world(server, &world)?;
                 if task::has_task(&world) {
-                    return Err(fail(format!(
-                        "A task is already present for {world}. Cancel it first."
-                    )));
+                    return Err(task::already_present(&world));
                 }
                 let sel = task::selection(&key);
                 let mut spec = sel.to_spec(world.clone());
@@ -259,7 +285,7 @@ impl CommandHandler for Handler {
                     // Region files cannot be listed, so the scan covers the world border square.
                     let w = server
                         .get_world_by_name(&world)
-                        .ok_or_else(|| fail(format!("World '{world}' not found.")))?;
+                        .ok_or_else(|| not_found(&world))?;
                     let border = w.get_world_border();
                     check_border(border.get_diameter()).map_err(fail)?;
                     spec.apply_world_border(
@@ -267,8 +293,8 @@ impl CommandHandler for Handler {
                         border.get_center_z(),
                         border.get_diameter(),
                     );
-                    format!(
-                        "every generated chunk outside the {} of radius {} at {}, {} (scanning {} chunks of world border area)",
+                    msg!(
+                        "every generated chunk outside the {0} of radius {1} at {2}, {3} (scanning {4} chunks of world border area)",
                         sel.shape.name(),
                         sel.radius_text(),
                         sel.center_x,
@@ -276,8 +302,8 @@ impl CommandHandler for Handler {
                         spec.total()
                     )
                 } else {
-                    format!(
-                        "every generated chunk inside the {} of radius {} at {}, {}",
+                    msg!(
+                        "every generated chunk inside the {0} of radius {1} at {2}, {3}",
                         sel.shape.name(),
                         sel.radius_text(),
                         sel.center_x,
@@ -291,123 +317,146 @@ impl CommandHandler for Handler {
                 spec.trim = Some(trim);
                 task::set_pending(&key, Action::Trim(Box::new(spec), starter));
                 say(
-                    &sender,
-                    format!(
-                        "[ChunkLoader] This will permanently delete {scope} in {world}. Loaded chunks are retried for a few minutes, then skipped. Run /chunkloader confirm within 30 seconds."
+                    sender,
+                    lang,
+                    msg!(
+                        "[ChunkLoader] This will permanently delete {0} in {1}. Loaded chunks are retried for a few minutes, then skipped. Run /chunkloader confirm within 30 seconds.",
+                        scope,
+                        &world
                     ),
                 );
             }
             Kind::Pause(given) => {
-                let world = optional_world(&server, &args, given)?;
+                let world = optional_world(server, args, given)?;
                 match task::pause(world.as_deref()) {
-                    0 => return Err(fail("No running tasks to pause.")),
-                    n => say(&sender, format!("[ChunkLoader] Paused {n} task(s).")),
+                    0 => return Err(msg!("No running tasks to pause.")),
+                    n => say(sender, lang, msg!("[ChunkLoader] Paused {0} task(s).", n)),
                 }
             }
             Kind::Continue(given) => {
-                let world = optional_world(&server, &args, given)?;
+                let world = optional_world(server, args, given)?;
                 let (n, refused) = task::resume(world.as_deref(), starter);
                 for line in &refused {
-                    say(&sender, line);
+                    say(sender, lang, line);
                 }
                 match n {
-                    0 if refused.is_empty() => return Err(fail("No paused tasks to continue.")),
+                    0 if refused.is_empty() => return Err(msg!("No paused tasks to continue.")),
                     0 => {}
-                    n => say(&sender, format!("[ChunkLoader] Continuing {n} task(s).")),
+                    n => say(
+                        sender,
+                        lang,
+                        msg!("[ChunkLoader] Continuing {0} task(s).", n),
+                    ),
                 }
             }
             Kind::Cancel(given) => {
-                let world = optional_world(&server, &args, given)?;
+                let world = optional_world(server, args, given)?;
                 let n = task::count(world.as_deref());
                 if n == 0 {
-                    return Err(fail("No tasks to cancel."));
+                    return Err(msg!("No tasks to cancel."));
                 }
                 task::set_pending(&key, Action::Cancel(world));
                 say(
-                    &sender,
-                    format!(
-                        "[ChunkLoader] This will cancel {n} task(s). Run /chunkloader confirm within 30 seconds."
+                    sender,
+                    lang,
+                    msg!(
+                        "[ChunkLoader] This will cancel {0} task(s). Run /chunkloader confirm within 30 seconds.",
+                        n
                     ),
                 );
             }
             Kind::Confirm => match task::confirm(&key) {
-                Ok(msg) => say(&sender, msg),
-                Err(e) => return Err(fail(e)),
+                Ok(msg) => say(sender, lang, msg),
+                Err(e) => return Err(e),
             },
             Kind::Reload => match task::reload_config() {
                 Some(w) => say(
-                    &sender,
-                    format!("[ChunkLoader] Config reloaded with defaults: {w}."),
+                    sender,
+                    lang,
+                    msg!("[ChunkLoader] Config reloaded with defaults: {0}.", w),
                 ),
-                None => say(&sender, "[ChunkLoader] Config reloaded."),
+                None => say(sender, lang, msg!("[ChunkLoader] Config reloaded.")),
             },
             Kind::Quiet => {
-                let secs = int_arg(&args, "seconds")?.max(1);
+                let secs = int_arg(args, "seconds")?.max(1);
                 let secs = task::set_update_interval(u64::from(secs.unsigned_abs()));
                 say(
-                    &sender,
-                    format!("[ChunkLoader] Progress messages every {secs} second(s)."),
+                    sender,
+                    lang,
+                    msg!("[ChunkLoader] Progress messages every {0} second(s).", secs),
                 );
             }
             Kind::Silent => {
                 let on = task::toggle_silent();
                 say(
-                    &sender,
-                    format!(
-                        "[ChunkLoader] Progress messages are now {}.",
-                        if on { "off (silent)" } else { "on" }
-                    ),
+                    sender,
+                    lang,
+                    if on {
+                        msg!("[ChunkLoader] Progress messages are now off (silent).")
+                    } else {
+                        msg!("[ChunkLoader] Progress messages are now on.")
+                    },
                 );
             }
             Kind::Limit => {
-                let cps = int_arg(&args, "cps")?.max(0);
+                let cps = int_arg(args, "cps")?.max(0);
                 task::set_rate_limit(cps.unsigned_abs());
                 if cps == 0 {
-                    say(&sender, "[ChunkLoader] Rate limit removed.");
+                    say(sender, lang, msg!("[ChunkLoader] Rate limit removed."));
                 } else {
                     say(
-                        &sender,
-                        format!("[ChunkLoader] Limited to {cps} chunks per second per task."),
+                        sender,
+                        lang,
+                        msg!(
+                            "[ChunkLoader] Limited to {0} chunks per second per task.",
+                            cps
+                        ),
                     );
                 }
             }
             Kind::Help(given) => {
-                let page = if given { int_arg(&args, "page")? } else { 1 };
+                let page = if given { int_arg(args, "page")? } else { 1 };
                 let (lines, page, pages) = help::page(
                     help::ENTRIES,
                     page.max(1).unsigned_abs() as usize,
                     help::PER_PAGE,
+                    lang,
                 );
                 say(
-                    &sender,
-                    format!("[ChunkLoader] Commands, page {page}/{pages}:"),
+                    sender,
+                    lang,
+                    msg!("[ChunkLoader] Commands, page {0}/{1}:", page, pages),
                 );
                 for line in lines {
-                    say(&sender, line);
+                    say(sender, lang, line);
                 }
             }
             Kind::Progress => {
                 let lines = task::status_lines();
                 if lines.is_empty() {
-                    say(&sender, "[ChunkLoader] No tasks are running.");
+                    say(sender, lang, msg!("[ChunkLoader] No tasks are running."));
                 }
                 for line in lines {
-                    say(&sender, line);
+                    say(sender, lang, line);
                 }
             }
             Kind::World => {
-                let world = text_arg(&args, "world")?;
-                require_world(&server, &world)?;
+                let world = text_arg(args, "world")?;
+                require_world(server, &world)?;
                 task::edit_selection(&key, |s| s.world = Some(world.clone()));
-                say(&sender, format!("[ChunkLoader] World changed to {world}."));
+                say(
+                    sender,
+                    lang,
+                    msg!("[ChunkLoader] World changed to {0}.", &world),
+                );
             }
             Kind::Center(explicit) => {
                 let (x, z) = if explicit {
-                    (int_arg(&args, "x")?, int_arg(&args, "z")?)
+                    (int_arg(args, "x")?, int_arg(args, "z")?)
                 } else {
                     let pos = sender
                         .position()
-                        .ok_or_else(|| fail("Only players can omit the coordinates."))?;
+                        .ok_or_else(|| msg!("Only players can omit the coordinates."))?;
                     (pos.0.floor() as i32, pos.2.floor() as i32)
                 };
                 task::edit_selection(&key, |s| {
@@ -415,27 +464,29 @@ impl CommandHandler for Handler {
                     s.center_z = z;
                 });
                 say(
-                    &sender,
-                    format!("[ChunkLoader] Center changed to {x}, {z}."),
+                    sender,
+                    lang,
+                    msg!("[ChunkLoader] Center changed to {0}, {1}.", x, z),
                 );
             }
             Kind::Radius(two) => {
-                let rx = int_arg(&args, "radius")?;
-                let rz = if two { int_arg(&args, "radiusZ")? } else { rx };
+                let rx = int_arg(args, "radius")?;
+                let rz = if two { int_arg(args, "radiusZ")? } else { rx };
                 check_radius(rx).map_err(fail)?;
                 check_radius(rz).map_err(fail)?;
                 task::edit_selection(&key, |s| s.set_radius(rx, rz));
                 say(
-                    &sender,
-                    format!(
-                        "[ChunkLoader] Radius changed to {}.",
+                    sender,
+                    lang,
+                    msg!(
+                        "[ChunkLoader] Radius changed to {0}.",
                         task::selection(&key).radius_text()
                     ),
                 );
             }
             Kind::Corners => {
-                let (x1, z1) = (int_arg(&args, "x1")?, int_arg(&args, "z1")?);
-                let (x2, z2) = (int_arg(&args, "x2")?, int_arg(&args, "z2")?);
+                let (x1, z1) = (int_arg(args, "x1")?, int_arg(args, "z1")?);
+                let (x2, z2) = (int_arg(args, "x2")?, int_arg(args, "z2")?);
                 let mut probe = Selection::default();
                 probe.set_corners(x1, z1, x2, z2);
                 check_radius(probe.radius_x).map_err(fail)?;
@@ -443,9 +494,10 @@ impl CommandHandler for Handler {
                 task::edit_selection(&key, |s| s.set_corners(x1, z1, x2, z2));
                 let sel = task::selection(&key);
                 say(
-                    &sender,
-                    format!(
-                        "[ChunkLoader] Selection set to a rectangle centered at {}, {} with a radius of {}.",
+                    sender,
+                    lang,
+                    msg!(
+                        "[ChunkLoader] Selection set to a rectangle centered at {0}, {1} with a radius of {2}.",
                         sel.center_x,
                         sel.center_z,
                         sel.radius_text()
@@ -453,17 +505,18 @@ impl CommandHandler for Handler {
                 );
             }
             Kind::Shape => {
-                let shape: Shape = parse(&text_arg(&args, "shape")?)?;
+                let shape: Shape = parse(&text_arg(args, "shape")?)?;
                 task::edit_selection(&key, |s| s.shape = shape);
                 say(
-                    &sender,
-                    format!("[ChunkLoader] Shape changed to {}.", shape.name()),
+                    sender,
+                    lang,
+                    msg!("[ChunkLoader] Shape changed to {0}.", shape.name()),
                 );
             }
             Kind::Pattern(with_value) => {
-                let name = text_arg(&args, "pattern")?;
+                let name = text_arg(args, "pattern")?;
                 let value = if with_value {
-                    Some(text_arg(&args, "value")?)
+                    Some(text_arg(args, "value")?)
                 } else {
                     None
                 };
@@ -474,18 +527,20 @@ impl CommandHandler for Handler {
                 });
                 let suffix = csv.map(|c| format!(" ({c}.csv)")).unwrap_or_default();
                 say(
-                    &sender,
-                    format!(
-                        "[ChunkLoader] Pattern changed to {}{suffix}.",
-                        pattern.name()
+                    sender,
+                    lang,
+                    msg!(
+                        "[ChunkLoader] Pattern changed to {0}{1}.",
+                        pattern.name(),
+                        suffix
                     ),
                 );
             }
             Kind::Spawn => {
-                let world = resolve_world(&server, &sender, &key)?;
+                let world = resolve_world(server, sender, &key)?;
                 let w = server
                     .get_world_by_name(&world)
-                    .ok_or_else(|| fail(format!("World '{world}' not found.")))?;
+                    .ok_or_else(|| not_found(&world))?;
                 let pos = w.get_spawn_location().pos;
                 task::edit_selection(&key, |s| {
                     s.world = Some(world);
@@ -493,18 +548,20 @@ impl CommandHandler for Handler {
                     s.center_z = pos.z;
                 });
                 say(
-                    &sender,
-                    format!(
-                        "[ChunkLoader] Center changed to world spawn {}, {}.",
-                        pos.x, pos.z
+                    sender,
+                    lang,
+                    msg!(
+                        "[ChunkLoader] Center changed to world spawn {0}, {1}.",
+                        pos.x,
+                        pos.z
                     ),
                 );
             }
             Kind::WorldBorder => {
-                let world = resolve_world(&server, &sender, &key)?;
+                let world = resolve_world(server, sender, &key)?;
                 let w = server
                     .get_world_by_name(&world)
-                    .ok_or_else(|| fail(format!("World '{world}' not found.")))?;
+                    .ok_or_else(|| not_found(&world))?;
                 let border = w.get_world_border();
                 let (cx, cz) = (
                     border.get_center_x().floor() as i32,
@@ -520,9 +577,13 @@ impl CommandHandler for Handler {
                     s.set_radius(radius, radius);
                 });
                 say(
-                    &sender,
-                    format!(
-                        "[ChunkLoader] Selection set from world border: center {cx}, {cz}, radius {radius} blocks."
+                    sender,
+                    lang,
+                    msg!(
+                        "[ChunkLoader] Selection set from world border: center {0}, {1}, radius {2} blocks.",
+                        cx,
+                        cz,
+                        radius
                     ),
                 );
             }

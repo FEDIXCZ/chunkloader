@@ -12,7 +12,10 @@ use pumpkin_plugin_api::{
     uuid::Uuid,
 };
 
-use crate::task::Starter;
+use crate::{
+    lang::{Lang, Msg},
+    task::Starter,
+};
 
 struct Bar {
     bar: BossBar,
@@ -40,7 +43,7 @@ thread_local! {
 }
 
 /// Shows or updates the bar of `world` for the starter. `fraction` is 0..=1.
-pub async fn show(server: &Server, world: &str, starter: Starter, fraction: f32, title: &str) {
+pub async fn show(server: &Server, world: &str, starter: Starter, fraction: f32, title: &Msg) {
     let Some(owner) = starter else {
         return;
     };
@@ -60,7 +63,7 @@ pub async fn show(server: &Server, world: &str, starter: Starter, fraction: f32,
         Some(bar) if bar.owner == owner => bar,
         _ => Bar {
             bar: BossBar::new(
-                TextComponent::text(title),
+                TextComponent::text("ChunkLoader"),
                 BossBarColor::Green,
                 BossBarDivision::NoDivision,
             ),
@@ -77,6 +80,7 @@ pub async fn show(server: &Server, world: &str, starter: Starter, fraction: f32,
     match player() {
         None => bar.shown = false,
         Some(p) => {
+            let p_locale = p.get_locale();
             if !bar.shown {
                 if let Some(old) = player() {
                     bar.bar.remove_player(old).await;
@@ -84,7 +88,10 @@ pub async fn show(server: &Server, world: &str, starter: Starter, fraction: f32,
                 bar.bar.add_player(p).await;
                 bar.shown = true;
             }
-            bar.bar.set_title(TextComponent::text(title)).await;
+            let lang = Lang::from_locale(&p_locale);
+            bar.bar
+                .set_title(TextComponent::text(&title.render(lang)))
+                .await;
             bar.bar.set_health(fraction.clamp(0.0, 1.0)).await;
         }
     }

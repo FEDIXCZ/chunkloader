@@ -62,7 +62,7 @@ impl Shape {
 }
 
 impl FromStr for Shape {
-    type Err = String;
+    type Err = crate::lang::Msg;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
@@ -75,8 +75,9 @@ impl FromStr for Shape {
             "pentagon" => Ok(Self::Pentagon),
             "hexagon" => Ok(Self::Hexagon),
             "star" => Ok(Self::Star),
-            other => Err(format!(
-                "unknown shape '{other}', expected square, circle, rectangle, ellipse (oval), diamond, triangle, pentagon, hexagon or star"
+            other => Err(crate::msg!(
+                "unknown shape '{0}', expected square, circle, rectangle, ellipse (oval), diamond, triangle, pentagon, hexagon or star",
+                other
             )),
         }
     }

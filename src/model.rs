@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     iterator::{ChunkIterator, Pattern},
+    lang::Msg,
+    msg,
     shape::{Poly, Region, Shape},
 };
 
@@ -14,23 +16,27 @@ pub const MAX_BORDER_DIAMETER: f64 = 100_000.0;
 pub const MAX_RADIUS_BLOCKS: i32 = 30_000_000;
 
 /// Rejects radii that would make a task absurdly large.
-pub fn check_radius(blocks: i32) -> Result<(), String> {
+pub fn check_radius(blocks: i32) -> Result<(), Msg> {
     if blocks <= MAX_RADIUS_BLOCKS {
         Ok(())
     } else {
-        Err(format!(
-            "The radius {blocks} is too large, the limit is {MAX_RADIUS_BLOCKS} blocks."
+        Err(msg!(
+            "The radius {0} is too large, the limit is {1} blocks.",
+            blocks,
+            MAX_RADIUS_BLOCKS
         ))
     }
 }
 
 /// Checks that a world border is small enough to scan or iterate.
-pub fn check_border(diameter: f64) -> Result<(), String> {
+pub fn check_border(diameter: f64) -> Result<(), Msg> {
     if diameter.is_finite() && diameter <= MAX_BORDER_DIAMETER {
         Ok(())
     } else {
-        Err(format!(
-            "The world border is too large ({diameter:.0} blocks, limit {MAX_BORDER_DIAMETER:.0}). Set a world border first."
+        Err(msg!(
+            "The world border is too large ({0} blocks, limit {1}). Set a world border first.",
+            format!("{diameter:.0}"),
+            format!("{MAX_BORDER_DIAMETER:.0}")
         ))
     }
 }
@@ -181,11 +187,11 @@ impl Selection {
     }
 
     /// Radius text for messages: both radii when they differ and the shape uses both.
-    pub fn radius_text(&self) -> String {
+    pub fn radius_text(&self) -> Msg {
         if self.shape.uses_two_radii() && self.radius_x != self.radius_z {
-            format!("{} x {} blocks (x by z)", self.radius_x, self.radius_z)
+            msg!("{0} x {1} blocks (x by z)", self.radius_x, self.radius_z)
         } else {
-            format!("{} blocks", self.radius_x)
+            msg!("{0} blocks", self.radius_x)
         }
     }
 
@@ -574,12 +580,12 @@ mod tests {
     #[test]
     fn radius_text_shows_both_when_different() {
         let mut s = Selection::default();
-        assert_eq!(s.radius_text(), "500 blocks");
+        assert_eq!(s.radius_text().to_string(), "500 blocks");
         s.shape = Shape::Rectangle;
         s.radius_z = 100;
-        assert_eq!(s.radius_text(), "500 x 100 blocks (x by z)");
+        assert_eq!(s.radius_text().to_string(), "500 x 100 blocks (x by z)");
         s.shape = Shape::Circle;
-        assert_eq!(s.radius_text(), "500 blocks");
+        assert_eq!(s.radius_text().to_string(), "500 blocks");
     }
 
     #[test]

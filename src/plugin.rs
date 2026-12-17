@@ -7,7 +7,7 @@ use pumpkin_plugin_api::{
     register_plugin,
 };
 
-use crate::{commands, task};
+use crate::{commands, msg, task};
 
 struct ChunkLoader;
 
@@ -43,13 +43,15 @@ impl Plugin for ChunkLoader {
         task::reload_config();
         let loaded = task::load_saved();
         if loaded > 0 {
-            if task::config().continue_on_restart {
-                tracing::info!("[ChunkLoader] Resumed {loaded} saved task(s).");
+            let line = if task::config().continue_on_restart {
+                msg!("[ChunkLoader] Resumed {0} saved task(s).", loaded)
             } else {
-                tracing::info!(
-                    "[ChunkLoader] Loaded {loaded} saved task(s). Use /chunkloader continue to resume them."
-                );
-            }
+                msg!(
+                    "[ChunkLoader] Loaded {0} saved task(s). Use /chunkloader continue to resume them.",
+                    loaded
+                )
+            };
+            tracing::info!("{}", line.render(task::log_lang()));
         }
         Ok(())
     }

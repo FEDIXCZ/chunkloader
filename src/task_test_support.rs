@@ -103,6 +103,9 @@ impl Server {
 }
 pub struct Player(World);
 impl Player {
+    pub fn get_locale(&self) -> String {
+        "en_us".into()
+    }
     pub fn send_system_message(&self, text: TextComponent, _: bool) {
         self.0.0.lock().unwrap().messages.push(text.0);
     }
@@ -137,12 +140,18 @@ pub mod display {
     /// Bar updates as (world, percent, title), and hidden worlds.
     pub static SHOWN: Mutex<Vec<(String, u32, String)>> = Mutex::new(Vec::new());
     pub static HIDDEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    pub async fn show(_: &Server, world: &str, starter: Starter, fraction: f32, title: &str) {
+    pub async fn show(
+        _: &Server,
+        world: &str,
+        starter: Starter,
+        fraction: f32,
+        title: &crate::lang::Msg,
+    ) {
         if starter.is_some() {
             SHOWN.lock().unwrap().push((
                 world.into(),
                 (fraction * 100.0).round() as u32,
-                title.into(),
+                title.to_string(),
             ));
         }
     }
