@@ -1,4 +1,6 @@
 //! Plugin configuration (`data/config.json`). Pure parsing, so it is host-testable.
+//!
+//! The file is JSON with `//` comments: every key gets a short explanation above it.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -104,6 +106,125 @@ pub struct Config {
     pub max_border_diameter: u32,
 }
 
+/// Short explanation written above each key of the config file, in file order.
+const COMMENTS: &[(&str, &str)] = &[
+    (
+        "continue_on_restart",
+        "Resume saved tasks automatically when the server starts.",
+    ),
+    (
+        "force_load_existing_chunks",
+        "Also load chunks that already exist (normally they are skipped).",
+    ),
+    (
+        "batch_size",
+        "Chunks generated at the same time per task (1-256). Higher = faster, more load.",
+    ),
+    (
+        "rate_limit",
+        "Max chunks per second per task. 0 = unlimited.",
+    ),
+    (
+        "auto_throttle",
+        "Slow down automatically when the server lags (tick time above max_mspt).",
+    ),
+    (
+        "max_mspt",
+        "Tick time in ms above which auto_throttle slows down (10-1000). 50 ms = 20 TPS limit.",
+    ),
+    (
+        "players_online",
+        "What tasks do while players are online: \"ignore\", \"pause\" or \"slow\".",
+    ),
+    (
+        "players_online_min",
+        "How many players must be online before players_online applies (min 1).",
+    ),
+    (
+        "players_online_rate_limit",
+        "Chunks per second per task in \"slow\" mode (min 1).",
+    ),
+    ("silent", "true = no periodic progress messages."),
+    (
+        "update_interval",
+        "Seconds between progress messages (min 1).",
+    ),
+    (
+        "log_interval",
+        "Seconds between progress lines in the server log (min 1).",
+    ),
+    (
+        "progress_bossbar",
+        "Show progress in a boss bar to the player who started the task (instead of chat).",
+    ),
+    (
+        "bossbar_color",
+        "Boss bar color: pink, blue, red, green, yellow, purple or white.",
+    ),
+    (
+        "language",
+        "Console and log language: \"en\" or \"cs\". Players get their client language.",
+    ),
+    (
+        "default_radius",
+        "Default radius in blocks for new selections.",
+    ),
+    (
+        "default_shape",
+        "Default shape: square, circle, rectangle, ellipse, diamond, triangle, pentagon, hexagon or star.",
+    ),
+    (
+        "default_pattern",
+        "Default pattern: concentric, spiral, loop, strip, ring, region or world.",
+    ),
+    (
+        "max_border_diameter",
+        "Largest world border (blocks) that trim and the world pattern accept.",
+    ),
+    (
+        "update_check",
+        "Check GitHub once a day for a new version and tell operators.",
+    ),
+];
+
+/// Removes `//` line and `/* */` block comments outside of strings, so the rest parses as JSON.
+pub fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_str = false;
+    while let Some(c) = chars.next() {
+        if in_str {
+            out.push(c);
+            match c {
+                '\\' => out.extend(chars.next()),
+                '"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('"', _) => {
+                in_str = true;
+                out.push(c);
+            }
+            ('/', Some('/')) => while chars.next_if(|&n| n != '\n').is_some() {},
+            ('/', Some('*')) => {
+                chars.next();
+                let mut prev = ' ';
+                for n in chars.by_ref() {
+                    if prev == '*' && n == '/' {
+                        break;
+                    }
+                    prev = n;
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 impl Config {
     pub const DEFAULT: Self = Self {
         continue_on_restart: false,
@@ -139,10 +260,16 @@ impl Config {
     /// Whether a config text lacks any known key (an older file), so it should be rewritten
     /// with the values it has plus the defaults of the new keys.
     pub fn lacks_keys(text: &str) -> bool {
-        match serde_json::from_str::<Value>(text) {
+        match serde_json::from_str::<Value>(&strip_comments(text)) {
             Ok(Value::Object(obj)) => Self::keys().iter().any(|k| !obj.contains_key(k)),
             _ => false,
         }
+    }
+
+    /// Whether a config file should be rewritten: it lacks keys or has no explanations yet.
+    /// The user's values are kept either way.
+    pub fn needs_rewrite(text: &str) -> bool {
+        Self::lacks_keys(text) || !text.contains("//")
     }
 
     /// Whether `players` online players trigger the `players_online` rule.
@@ -164,7 +291,7 @@ impl Config {
     /// Parses config text. Missing or wrongly typed keys fall back to defaults, unknown keys are
     /// ignored and out-of-range numbers are clamped. Invalid JSON gives the defaults and a warning.
     pub fn parse(text: &str) -> (Self, Option<Msg>) {
-        let value: Value = match serde_json::from_str(text) {
+        let value: Value = match serde_json::from_str(&strip_comments(text)) {
             Ok(v) => v,
             Err(e) => {
                 return (
@@ -253,8 +380,21 @@ impl Config {
         self
     }
 
+    /// The config file text: pretty JSON with a short `//` comment above each key.
     pub fn encode(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_default()
+        let Ok(Value::Object(map)) = serde_json::to_value(self) else {
+            return String::new();
+        };
+        let mut out =
+            String::from("// ChunkLoader config. Apply changes with /chunkloader reload.\n{\n");
+        let last = COMMENTS.len().saturating_sub(1);
+        for (i, (key, comment)) in COMMENTS.iter().enumerate() {
+            let value = map.get(*key).unwrap_or(&Value::Null);
+            let comma = if i == last { "" } else { "," };
+            out.push_str(&format!("  // {comment}\n  \"{key}\": {value}{comma}\n"));
+        }
+        out.push_str("}\n");
+        out
     }
 }
 
@@ -371,6 +511,35 @@ mod tests {
         // Values of an old file survive the rewrite.
         let (c, _) = Config::parse(r#"{"rate_limit":12}"#);
         assert_eq!(Config::parse(&c.encode()).0.rate_limit, 12);
+    }
+
+    #[test]
+    fn every_key_has_a_comment_and_comments_are_ignored() {
+        let mut commented: Vec<_> = COMMENTS.iter().map(|(k, _)| k.to_string()).collect();
+        commented.sort();
+        assert_eq!(
+            commented,
+            Config::keys(),
+            "COMMENTS must list every key once"
+        );
+        let text = Config::DEFAULT.encode();
+        assert_eq!(text.matches("  // ").count(), Config::keys().len());
+        assert!(!Config::needs_rewrite(&text));
+        let (c, w) = Config::parse(
+            "// top\n{ /* block */ \"silent\": true, // trailing\n \"language\": \"cs\" }",
+        );
+        assert!(w.is_none());
+        assert!(c.silent);
+        assert_eq!(c.language, Lang::Cs);
+        // Slashes inside strings stay.
+        assert_eq!(strip_comments(r#"{"a":"x//y\"/*"}"#), r#"{"a":"x//y\"/*"}"#);
+    }
+
+    #[test]
+    fn complete_file_without_comments_is_rewritten() {
+        let plain = serde_json::to_string_pretty(&Config::DEFAULT).unwrap();
+        assert!(!Config::lacks_keys(&plain));
+        assert!(Config::needs_rewrite(&plain));
     }
 
     #[test]

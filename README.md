@@ -125,10 +125,12 @@ All patterns except `csv` yield exactly the chunks inside the selected shape. `s
 
 ## Config
 
-`data/config.json` is created with the defaults on first load. Missing or wrongly typed keys use the
-default, unknown keys are ignored, invalid JSON logs a warning and uses the defaults. A file from an
-older version that lacks keys is rewritten on load and on `reload`: its own values stay, the new
-keys are added with their defaults (unknown keys are dropped).
+`data/config.json` is created with the defaults on first load. It is JSON with `//` comments: each
+key has a short explanation above it (`//` and `/* */` comments are allowed anywhere). Missing or
+wrongly typed keys use the default, unknown keys are ignored, invalid JSON logs a warning and uses
+the defaults. A file from an older version that lacks keys or the explanations is rewritten on load
+and on `reload`: its own values stay, new keys are added with their defaults and the comments are
+written in (unknown keys and your own comments are dropped).
 
 | Key | Default | Meaning |
 | --- | --- | --- |

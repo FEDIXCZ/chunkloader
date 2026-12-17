@@ -245,8 +245,9 @@ pub fn reload_config() -> Option<Msg> {
     let (cfg, warning) = match fs::read_to_string(CONFIG_FILE) {
         Ok(text) => {
             let (cfg, warning) = Config::parse(&text);
-            // An older file gets the new keys written in, with its own values kept.
-            if warning.is_none() && Config::lacks_keys(&text) {
+            // An older file gets the new keys and the explanations written in, with its own
+            // values kept.
+            if warning.is_none() && Config::needs_rewrite(&text) {
                 write_config(&cfg);
             }
             (cfg, warning)
