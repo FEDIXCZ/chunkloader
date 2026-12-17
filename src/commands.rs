@@ -236,7 +236,8 @@ impl Handler {
                             .get_world_by_name(&world)
                             .ok_or_else(|| not_found(&world))?;
                         let border = w.get_world_border();
-                        check_border(border.get_diameter()).map_err(fail)?;
+                        check_border(border.get_diameter(), task::config().max_border_diameter)
+                            .map_err(fail)?;
                         spec.apply_world_border(
                             border.get_center_x(),
                             border.get_center_z(),
@@ -288,7 +289,8 @@ impl Handler {
                         .get_world_by_name(&world)
                         .ok_or_else(|| not_found(&world))?;
                     let border = w.get_world_border();
-                    check_border(border.get_diameter()).map_err(fail)?;
+                    check_border(border.get_diameter(), task::config().max_border_diameter)
+                        .map_err(fail)?;
                     spec.apply_world_border(
                         border.get_center_x(),
                         border.get_center_z(),

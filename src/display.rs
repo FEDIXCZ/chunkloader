@@ -13,6 +13,7 @@ use pumpkin_plugin_api::{
 };
 
 use crate::{
+    config::BarColor,
     lang::{Lang, Msg},
     task::Starter,
 };
@@ -23,6 +24,19 @@ struct Bar {
     /// The owner was online at the last update. A player who rejoined lost the bar on their
     /// client while the host still lists them, so the bar is sent again.
     shown: bool,
+    color: BarColor,
+}
+
+const fn host_color(color: BarColor) -> BossBarColor {
+    match color {
+        BarColor::Pink => BossBarColor::Pink,
+        BarColor::Blue => BossBarColor::Blue,
+        BarColor::Red => BossBarColor::Red,
+        BarColor::Green => BossBarColor::Green,
+        BarColor::Yellow => BossBarColor::Yellow,
+        BarColor::Purple => BossBarColor::Purple,
+        BarColor::White => BossBarColor::White,
+    }
 }
 
 enum Slot {
@@ -43,7 +57,14 @@ thread_local! {
 }
 
 /// Shows or updates the bar of `world` for the starter. `fraction` is 0..=1.
-pub async fn show(server: &Server, world: &str, starter: Starter, fraction: f32, title: &Msg) {
+pub async fn show(
+    server: &Server,
+    world: &str,
+    starter: Starter,
+    fraction: f32,
+    title: &Msg,
+    color: BarColor,
+) {
     let Some(owner) = starter else {
         return;
     };
@@ -64,11 +85,12 @@ pub async fn show(server: &Server, world: &str, starter: Starter, fraction: f32,
         _ => Bar {
             bar: BossBar::new(
                 TextComponent::text("ChunkLoader"),
-                BossBarColor::Green,
+                host_color(color),
                 BossBarDivision::NoDivision,
             ),
             owner,
             shown: false,
+            color,
         },
     };
     let player = || {
@@ -93,6 +115,10 @@ pub async fn show(server: &Server, world: &str, starter: Starter, fraction: f32,
                 .set_title(TextComponent::text(&title.render(lang)))
                 .await;
             bar.bar.set_health(fraction.clamp(0.0, 1.0)).await;
+            if bar.color != color {
+                bar.bar.set_color(host_color(color)).await;
+                bar.color = color;
+            }
         }
     }
     BARS.with_borrow_mut(|b| {

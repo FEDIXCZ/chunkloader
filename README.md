@@ -6,7 +6,7 @@ server, written in Rust.
 It reimplements the behaviour of [Chunky](https://github.com/pop4959/Chunky) (GPL-3.0). It is fresh
 code, not a port of the Java source. Licensed GPL-3.0-or-later, see `LICENSE`.
 
-Status: plugin scheduler regressions pass (112 tests). The disposable-world server regression
+Status: plugin scheduler regressions pass (114 tests). The disposable-world server regression
 passes on an unmodified Pumpkin server. Player/operator permissions with a real client are not yet
 checked.
 
@@ -57,8 +57,8 @@ vertex pointing north (-z); the star has an inner radius of 0.382 times the oute
 its center point is inside or on the edge. Old saved tasks with a single `radius` still load.
 
 Each sender has their own selection (keyed by player UUID, the console and other non-players share
-one). Defaults: center 0,0, radius 500 blocks, square,
-concentric, and the sender's world (or the first world for the console).
+one). Defaults: center 0,0, radius `default_radius` (500 blocks), `default_shape` (square),
+`default_pattern` (concentric), and the sender's world (or the first world for the console).
 Block coordinates become chunks as in Chunky: center block to chunk (floor of /16), radius
 `ceil(blocks / 16)`.
 
@@ -84,7 +84,7 @@ the task starts no new chunks for a second. `progress` and the boss bar show
 
 ### Players online
 
-`players_online` decides what running tasks do while any player is online: `ignore` (default) runs as
+`players_online` decides what running tasks do while at least `players_online_min` players (default 1) are online: `ignore` (default) runs as
 usual, `pause` starts no new chunks until the server is empty again (chunks in flight still finish),
 `slow` caps each task at `players_online_rate_limit` chunks per second (default 10, or the lower
 `rate_limit`). The task stays running in both modes and continues at full speed on its own once the
@@ -103,7 +103,7 @@ Progress is shown to the player who started (or last continued) the task every `
 seconds while they are online: in a boss bar with `progress_bossbar` (default), otherwise as chat
 messages. The bar is removed when the task finishes, pauses or is cancelled, and sent again after the
 player rejoins. The completion message goes to them in chat. The server log gets the line
-every 5 s (console starters see only the log). Tasks restored from disk have no player starter.
+every `log_interval` seconds (default 5) (console starters see only the log). Tasks restored from disk have no player starter.
 `silent` turns off the periodic messages and log lines, the completion message stays. Format:
 `[ChunkLoader] Task running for <world>. Processed: N chunks (P%), ETA: ..., Rate: X cps, Current: x, z`.
 `/chunkloader progress` prints the same line for every task. Totals are computed once per task.
@@ -126,7 +126,9 @@ All patterns except `csv` yield exactly the chunks inside the selected shape. `s
 ## Config
 
 `data/config.json` is created with the defaults on first load. Missing or wrongly typed keys use the
-default, unknown keys are ignored, invalid JSON logs a warning and uses the defaults.
+default, unknown keys are ignored, invalid JSON logs a warning and uses the defaults. A file from an
+older version that lacks keys is rewritten on load and on `reload`: its own values stay, the new
+keys are added with their defaults (unknown keys are dropped).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -142,6 +144,13 @@ default, unknown keys are ignored, invalid JSON logs a warning and uses the defa
 | `players_online_rate_limit` | `10` | Chunks per second per task in `slow` mode, at least 1. |
 | `progress_bossbar` | `true` | Progress in a boss bar instead of chat messages. |
 | `update_check` | `true` | Ask GitHub once a day whether a newer release exists, see Update check. |
+| `players_online_min` | `1` | Players that must be online before `players_online` pauses or slows tasks. |
+| `log_interval` | `5` | Seconds between progress lines in the server log, at least 1. |
+| `bossbar_color` | `"green"` | `pink`, `blue`, `red`, `green`, `yellow`, `purple` or `white`. |
+| `default_radius` | `500` | Radius in blocks of a new selection. |
+| `default_shape` | `"square"` | Shape of a new selection. |
+| `default_pattern` | `"concentric"` | Pattern of a new selection (not `csv`). |
+| `max_border_diameter` | `100000` | Largest world border (blocks) that `trim outside` and the `world` pattern scan, 1000 to 60000000. |
 | `language` | `"en"` | Language of console replies and log lines: `en` or `cs`. Players always get their client language (Czech for `cs_*` clients, English otherwise). |
 
 ## Trim
@@ -151,7 +160,7 @@ it scans a known area:
 
 - `outside` (default): scans the square covering the world border and deletes every generated chunk
   that is not inside the selection. It refuses with "Set a world border first" when the border diameter is
-  above 100000 blocks.
+  above `max_border_diameter` (default 100000 blocks).
 - `inside`: scans only the selection and deletes every generated chunk in it.
 
 Earlier versions had an `inhabited <ticks>` filter. The v0.2 API cannot read inhabited time and
@@ -175,7 +184,7 @@ keyword wins. Select it first with `world <name>` and run `trim` without a world
 
 Radii are limited to 30000000 blocks on either axis.
 
-The `world` pattern refuses to start when the border diameter is above 100000 blocks.
+The `world` pattern refuses to start when the border diameter is above `max_border_diameter`.
 
 ## Update check
 
@@ -195,7 +204,7 @@ requests per hour per server IP, the check uses one a day. The HTTP client uses 
 Running tasks (kind, world, center, radius, shape, pattern, csv name, only-existing flag, trim options, processed count) are
 written to `tasks.json` in the plugin data folder (`fs.read.data` and `fs.write.data` permissions; inside
 WASI the folder is the preopened guest path `data`, so the plugin uses `data/tasks.json`) on start, pause, cancel,
-completion, every 5 s while running and on unload. On load they come back paused (or running with `continue_on_restart`); `/chunkloader continue`
+completion, every `log_interval` seconds (default 5) while running and on unload. On load they come back paused (or running with `continue_on_restart`); `/chunkloader continue`
 resumes from the saved processed count. `concentric` and `spiral` also save the last processed chunk
 and jump straight to the ring that holds it, so only that one ring is walked again (saves from older
 versions without it walk every skipped position once). Row and region patterns skip whole rows or

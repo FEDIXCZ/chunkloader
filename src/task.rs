@@ -38,7 +38,6 @@ use crate::{
     shape::Poly,
 };
 
-const LOG_INTERVAL_SECS: f64 = 5.0;
 /// Seconds between retry rounds for trim chunks that were loaded when the delete was tried.
 const RETRY_INTERVAL_SECS: f64 = 10.0;
 /// Retry rounds before the remaining loaded chunks are given up as skipped (about 5 minutes).
@@ -186,13 +185,30 @@ fn now() -> f64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
+/// The selection a sender starts with, from the `default_*` config keys.
+fn default_selection(cfg: &Config) -> Selection {
+    let mut sel = Selection {
+        shape: cfg.default_shape,
+        pattern: cfg.default_pattern,
+        ..Selection::default()
+    };
+    sel.set_radius(cfg.default_radius, cfg.default_radius);
+    sel
+}
+
 /// The sender's selection (defaults until they edit it).
 pub fn selection(key: &str) -> Selection {
-    state().selections.get(key).cloned().unwrap_or_default()
+    let st = state();
+    st.selections
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| default_selection(&st.config))
 }
 
 pub fn edit_selection(key: &str, f: impl FnOnce(&mut Selection)) {
-    f(state().selections.entry(key.to_string()).or_default());
+    let mut st = state();
+    let defaults = default_selection(&st.config);
+    f(st.selections.entry(key.to_string()).or_insert(defaults));
 }
 
 pub fn config() -> Config {
@@ -227,7 +243,14 @@ fn write_config(cfg: &Config) {
 /// unusable content.
 pub fn reload_config() -> Option<Msg> {
     let (cfg, warning) = match fs::read_to_string(CONFIG_FILE) {
-        Ok(text) => Config::parse(&text),
+        Ok(text) => {
+            let (cfg, warning) = Config::parse(&text);
+            // An older file gets the new keys written in, with its own values kept.
+            if warning.is_none() && Config::lacks_keys(&text) {
+                write_config(&cfg);
+            }
+            (cfg, warning)
+        }
         Err(_) => {
             write_config(&Config::DEFAULT);
             (Config::DEFAULT, None)
@@ -845,11 +868,12 @@ fn world_missing(name: &str) {
 /// claim new chunks this tick.
 fn may_claim(task: &mut Task, cfg: &Config, players: u32, mspt: f64, t: f64) -> bool {
     task.waiting = None;
-    let rate = cfg.effective_rate(players > 0);
+    let rate = cfg.effective_rate(cfg.players_trigger(players));
     if task.bucket.rate() != rate {
         task.bucket.set_rate(rate, t);
     }
-    if players > 0 && cfg.players_online == PlayersOnline::Pause {
+    let players_on = cfg.players_trigger(players);
+    if players_on && cfg.players_online == PlayersOnline::Pause {
         task.waiting = Some(Wait::Players);
         return false;
     }
@@ -1040,6 +1064,7 @@ async fn step(server: &Server, name: &str) {
         let mut st = state();
         let (silent, interval) = (st.config.silent, st.config.update_interval as f64);
         let bossbar = st.config.progress_bossbar;
+        let log_interval = st.config.log_interval as f64;
         let Some(task) = own_task(&mut st, name, &claim.cancel) else {
             return; // cancelled while the chunks were in flight
         };
@@ -1143,7 +1168,7 @@ async fn step(server: &Server, name: &str) {
         } else {
             let mut message = None;
             let mut log_now = false;
-            if t - task.last_log >= LOG_INTERVAL_SECS {
+            if t - task.last_log >= log_interval {
                 task.last_log = t;
                 log_now = true;
             }
@@ -1180,7 +1205,8 @@ async fn step(server: &Server, name: &str) {
             tell(server, starter, &line);
         }
         Some(Update::Bar(fraction, title)) => {
-            display::show(server, name, starter, fraction, &title).await;
+            let color = state().config.bossbar_color;
+            display::show(server, name, starter, fraction, &title, color).await;
         }
         None => {}
     }

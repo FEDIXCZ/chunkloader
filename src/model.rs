@@ -9,9 +9,6 @@ use crate::{
     shape::{Poly, Region, Shape},
 };
 
-/// Largest world border diameter (blocks) that tasks scanning the border accept.
-pub const MAX_BORDER_DIAMETER: f64 = 100_000.0;
-
 /// Largest selection radius in blocks, on either axis.
 pub const MAX_RADIUS_BLOCKS: i32 = 30_000_000;
 
@@ -28,15 +25,16 @@ pub fn check_radius(blocks: i32) -> Result<(), Msg> {
     }
 }
 
-/// Checks that a world border is small enough to scan or iterate.
-pub fn check_border(diameter: f64) -> Result<(), Msg> {
-    if diameter.is_finite() && diameter <= MAX_BORDER_DIAMETER {
+/// Checks that a world border is small enough to scan or iterate. `max` is the configured
+/// `max_border_diameter`.
+pub fn check_border(diameter: f64, max: u32) -> Result<(), Msg> {
+    if diameter.is_finite() && diameter <= f64::from(max) {
         Ok(())
     } else {
         Err(msg!(
             "The world border is too large ({0} blocks, limit {1}). Set a world border first.",
             format!("{diameter:.0}"),
-            format!("{MAX_BORDER_DIAMETER:.0}")
+            max
         ))
     }
 }
@@ -784,14 +782,14 @@ mod tests {
 
     #[test]
     fn border_limit() {
-        assert!(check_border(1000.0).is_ok());
-        assert!(check_border(100_000.0).is_ok());
-        assert!(check_border(100_001.0).is_err());
-        assert!(check_border(5.9e7).is_err());
-        assert!(check_border(f64::INFINITY).is_err());
-        assert!(check_border(f64::NAN).is_err());
+        assert!(check_border(1000.0, 100_000).is_ok());
+        assert!(check_border(100_000.0, 100_000).is_ok());
+        assert!(check_border(100_001.0, 100_000).is_err());
+        assert!(check_border(5.9e7, 100_000).is_err());
+        assert!(check_border(f64::INFINITY, 100_000).is_err());
+        assert!(check_border(f64::NAN, 100_000).is_err());
         assert!(
-            check_border(5.9e7)
+            check_border(5.9e7, 100_000)
                 .unwrap_err()
                 .contains("Set a world border first")
         );

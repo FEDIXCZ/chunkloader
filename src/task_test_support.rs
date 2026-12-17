@@ -146,6 +146,7 @@ pub mod display {
         starter: Starter,
         fraction: f32,
         title: &crate::lang::Msg,
+        _: crate::config::BarColor,
     ) {
         if starter.is_some() {
             SHOWN.lock().unwrap().push((
