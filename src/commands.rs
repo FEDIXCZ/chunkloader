@@ -62,7 +62,7 @@ enum Kind {
     Update,
     Quiet,
     Silent,
-    Bossbar,
+    Chat,
     Limit,
     /// `help`; `true` when a page argument is present.
     Help(bool),
@@ -407,6 +407,18 @@ impl Handler {
                     msg!("[ChunkLoader] Progress messages every {0} second(s).", secs),
                 );
             }
+            Kind::Chat => {
+                let on = task::toggle_chat_progress();
+                say(
+                    sender,
+                    lang,
+                    if on {
+                        msg!("[ChunkLoader] Progress in chat is now on.")
+                    } else {
+                        msg!("[ChunkLoader] Progress in chat is now off.")
+                    },
+                );
+            }
             Kind::Silent => {
                 let on = task::toggle_silent();
                 say(
@@ -416,18 +428,6 @@ impl Handler {
                         msg!("[ChunkLoader] Progress messages are now off (silent).")
                     } else {
                         msg!("[ChunkLoader] Progress messages are now on.")
-                    },
-                );
-            }
-            Kind::Bossbar => {
-                let on = task::toggle_bossbar();
-                say(
-                    sender,
-                    lang,
-                    if on {
-                        msg!("[ChunkLoader] Progress is now shown in a boss bar.")
-                    } else {
-                        msg!("[ChunkLoader] Progress is now shown in chat.")
                     },
                 );
             }
@@ -739,7 +739,7 @@ pub fn build() -> Command {
     .then(leaf("update", Kind::Update))
     .then(quiet)
     .then(leaf("silent", Kind::Silent))
-    .then(leaf("bossbar", Kind::Bossbar))
+    .then(leaf("chat", Kind::Chat))
     .then(limit)
     .then(help)
 }

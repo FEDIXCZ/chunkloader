@@ -13,34 +13,6 @@ use crate::{
     shape::Shape,
 };
 
-/// Boss bar colors the client knows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BarColor {
-    Pink,
-    Blue,
-    Red,
-    Green,
-    Yellow,
-    Purple,
-    White,
-}
-
-impl BarColor {
-    fn parse(s: &str) -> Option<Self> {
-        Some(match s.to_ascii_lowercase().as_str() {
-            "pink" => Self::Pink,
-            "blue" => Self::Blue,
-            "red" => Self::Red,
-            "green" => Self::Green,
-            "yellow" => Self::Yellow,
-            "purple" => Self::Purple,
-            "white" => Self::White,
-            _ => return None,
-        })
-    }
-}
-
 pub const MAX_BATCH: usize = 256;
 
 /// What running tasks do while players are online.
@@ -74,6 +46,8 @@ pub struct Config {
     pub force_load_existing_chunks: bool,
     /// No periodic progress messages.
     pub silent: bool,
+    /// Periodic progress messages in the starter's chat.
+    pub chat_progress: bool,
     /// Seconds between progress messages, at least 1.
     pub update_interval: u64,
     /// Chunks in flight per task, 1..=256.
@@ -87,8 +61,6 @@ pub struct Config {
     pub players_online: PlayersOnline,
     /// Chunks per second per task while players are online in `slow` mode, at least 1.
     pub players_online_rate_limit: u32,
-    /// Show progress to the starter in a boss bar instead of chat messages.
-    pub progress_bossbar: bool,
     /// Language of console replies and log lines. Players get their client language.
     pub language: Lang,
     /// Ask GitHub once a day whether a newer release exists.
@@ -97,7 +69,6 @@ pub struct Config {
     pub players_online_min: u32,
     /// Seconds between progress lines in the server log, at least 1.
     pub log_interval: u64,
-    pub bossbar_color: BarColor,
     /// Selection a sender starts with: radius in blocks, shape and pattern.
     pub default_radius: i32,
     pub default_shape: Shape,
@@ -144,7 +115,14 @@ const COMMENTS: &[(&str, &str)] = &[
         "players_online_rate_limit",
         "Chunks per second per task in \"slow\" mode (min 1).",
     ),
-    ("silent", "true = no periodic progress messages."),
+    (
+        "silent",
+        "true = no periodic progress messages (chat and server log).",
+    ),
+    (
+        "chat_progress",
+        "Send periodic progress to the player who started the task in chat.",
+    ),
     (
         "update_interval",
         "Seconds between progress messages (min 1).",
@@ -152,14 +130,6 @@ const COMMENTS: &[(&str, &str)] = &[
     (
         "log_interval",
         "Seconds between progress lines in the server log (min 1).",
-    ),
-    (
-        "progress_bossbar",
-        "Show progress in a boss bar to the player who started the task (instead of chat).",
-    ),
-    (
-        "bossbar_color",
-        "Boss bar color: pink, blue, red, green, yellow, purple or white.",
     ),
     (
         "language",
@@ -230,6 +200,7 @@ impl Config {
         continue_on_restart: false,
         force_load_existing_chunks: false,
         silent: false,
+        chat_progress: true,
         update_interval: 1,
         batch_size: 32,
         rate_limit: 0,
@@ -237,12 +208,10 @@ impl Config {
         max_mspt: 40,
         players_online: PlayersOnline::Ignore,
         players_online_rate_limit: 10,
-        progress_bossbar: true,
         language: Lang::En,
         update_check: true,
         players_online_min: 1,
         log_interval: 5,
-        bossbar_color: BarColor::Green,
         default_radius: DEFAULT_RADIUS_BLOCKS,
         default_shape: Shape::Square,
         default_pattern: Pattern::Concentric,
@@ -266,10 +235,18 @@ impl Config {
         }
     }
 
-    /// Whether a config file should be rewritten: it lacks keys or has no explanations yet.
-    /// The user's values are kept either way.
+    /// Whether a config file should be rewritten: it lacks keys, has keys this version no longer
+    /// knows (such as the removed boss bar options) or has no explanations yet. The user's values
+    /// are kept either way.
     pub fn needs_rewrite(text: &str) -> bool {
-        Self::lacks_keys(text) || !text.contains("//")
+        let unknown = match serde_json::from_str::<Value>(&strip_comments(text)) {
+            Ok(Value::Object(obj)) => {
+                let keys = Self::keys();
+                obj.keys().any(|k| !keys.contains(k))
+            }
+            _ => false,
+        };
+        unknown || Self::lacks_keys(text) || !text.contains("//")
     }
 
     /// Whether `players` online players trigger the `players_online` rule.
@@ -325,6 +302,7 @@ impl Config {
                 d.force_load_existing_chunks,
             ),
             silent: flag("silent", d.silent),
+            chat_progress: flag("chat_progress", d.chat_progress),
             update_interval: num("update_interval")
                 .map_or(d.update_interval, |v| v.max(1.0) as u64),
             batch_size: num("batch_size").map_or(d.batch_size, |v| v as usize),
@@ -338,7 +316,6 @@ impl Config {
                 .unwrap_or(d.players_online),
             players_online_rate_limit: num("players_online_rate_limit")
                 .map_or(d.players_online_rate_limit, |v| v.max(0.0) as u32),
-            progress_bossbar: flag("progress_bossbar", d.progress_bossbar),
             language: obj
                 .get("language")
                 .and_then(Value::as_str)
@@ -348,9 +325,6 @@ impl Config {
             players_online_min: num("players_online_min")
                 .map_or(d.players_online_min, |v| v.max(0.0) as u32),
             log_interval: num("log_interval").map_or(d.log_interval, |v| v.max(1.0) as u64),
-            bossbar_color: text("bossbar_color")
-                .and_then(BarColor::parse)
-                .unwrap_or(d.bossbar_color),
             default_radius: num("default_radius").map_or(d.default_radius, |v| {
                 v.clamp(1.0, f64::from(MAX_RADIUS_BLOCKS)) as i32
             }),
@@ -483,21 +457,17 @@ mod tests {
     #[test]
     fn new_keys_parse_and_clamp() {
         let (c, _) = Config::parse(
-            r#"{"players_online_min":0,"log_interval":30,"bossbar_color":"BLUE","default_radius":0,
+            r#"{"players_online_min":0,"log_interval":30,"default_radius":0,
                 "default_shape":"circle","default_pattern":"csv","max_border_diameter":5}"#,
         );
         assert_eq!(c.players_online_min, 1);
         assert_eq!(c.log_interval, 30);
-        assert_eq!(c.bossbar_color, BarColor::Blue);
         assert_eq!(c.default_radius, 1);
         assert_eq!(c.default_shape, Shape::Circle);
         assert_eq!(c.default_pattern, Pattern::Concentric);
         assert_eq!(c.max_border_diameter, 1_000);
-        let (c, _) = Config::parse(r#"{"bossbar_color":"rainbow","default_shape":"blob"}"#);
-        assert_eq!(
-            (c.bossbar_color, c.default_shape),
-            (BarColor::Green, Shape::Square)
-        );
+        let (c, _) = Config::parse(r#"{"default_shape":"blob"}"#);
+        assert_eq!(c.default_shape, Shape::Square);
         assert!(c.players_trigger(1) && !c.players_trigger(0));
     }
 
@@ -540,18 +510,22 @@ mod tests {
         let plain = serde_json::to_string_pretty(&Config::DEFAULT).unwrap();
         assert!(!Config::lacks_keys(&plain));
         assert!(Config::needs_rewrite(&plain));
+        // Keys that were removed (boss bar) get dropped by a rewrite.
+        let old = Config::DEFAULT
+            .encode()
+            .replacen('{', "{\n  \"progress_bossbar\": true,", 1);
+        assert!(Config::needs_rewrite(&old));
     }
 
     #[test]
     fn encode_roundtrips() {
         let c = Config {
             silent: true,
+            chat_progress: false,
             rate_limit: 7,
             update_interval: 9,
             players_online: PlayersOnline::Pause,
-            progress_bossbar: false,
             language: Lang::Cs,
-            bossbar_color: BarColor::Purple,
             default_shape: Shape::Star,
             default_pattern: Pattern::Spiral,
             default_radius: 1234,

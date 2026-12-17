@@ -228,13 +228,14 @@ static CS: &[(&str, &str)] = &[
         "[ChunkLoader] Zprávy o průběhu jsou teď vypnuté (silent).",
     ),
     (
-        "[ChunkLoader] Progress is now shown in a boss bar.",
-        "[ChunkLoader] Průběh se teď zobrazuje v boss baru.",
+        "[ChunkLoader] Progress in chat is now on.",
+        "[ChunkLoader] Průběh v chatu je teď zapnutý.",
     ),
     (
-        "[ChunkLoader] Progress is now shown in chat.",
-        "[ChunkLoader] Průběh se teď zobrazuje v chatu.",
+        "[ChunkLoader] Progress in chat is now off.",
+        "[ChunkLoader] Průběh v chatu je teď vypnutý.",
     ),
+    ("Toggle progress in chat", "Zapnout/vypnout průběh v chatu"),
     (
         "[ChunkLoader] Progress messages are now on.",
         "[ChunkLoader] Zprávy o průběhu jsou teď zapnuté.",
@@ -371,10 +372,6 @@ static CS: &[(&str, &str)] = &[
         "[ChunkLoader] {0} pro {1}: hotovo. Zpracováno: {2} chunků ({3} %){4}, Celkový čas: {5}",
     ),
     (
-        "ChunkLoader {0}: {1}% | ETA {2} | {3} cps{4}",
-        "ChunkLoader {0}: {1} % | zbývá {2} | {3} chunků/s{4}",
-    ),
-    (
         "The radius {0} is too large, the limit is {1} blocks.",
         "Poloměr {0} je příliš velký, limit je {1} bloků.",
     ),
@@ -476,10 +473,6 @@ static CS: &[(&str, &str)] = &[
     (
         "Toggle progress messages",
         "Zapnout/vypnout zprávy o průběhu",
-    ),
-    (
-        "Toggle boss bar or chat progress",
-        "Přepnout průběh mezi boss barem a chatem",
     ),
     (
         "Cap chunks per second, 0 = off",

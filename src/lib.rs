@@ -18,8 +18,6 @@ pub mod update;
 #[cfg(target_family = "wasm")]
 mod commands;
 #[cfg(target_family = "wasm")]
-mod display;
-#[cfg(target_family = "wasm")]
 mod http;
 #[cfg(target_family = "wasm")]
 mod plugin;

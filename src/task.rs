@@ -16,10 +16,8 @@ use std::{
     time::Instant,
 };
 
-#[cfg(target_family = "wasm")]
-use crate::display;
 #[cfg(all(test, not(target_family = "wasm")))]
-use crate::task_test_support::{Server, TextComponent, World, display, fs, scheduler, uuid::Uuid};
+use crate::task_test_support::{Server, TextComponent, World, fs, scheduler, uuid::Uuid};
 use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
 #[cfg(target_family = "wasm")]
 use pumpkin_plugin_api::{Server, TextComponent, World, scheduler, uuid::Uuid};
@@ -278,17 +276,10 @@ pub fn set_update_interval(secs: u64) -> u64 {
     update_config(|c| c.update_interval = secs).update_interval
 }
 
-/// Flips `progress_bossbar` and returns the new value. Turning it off removes every bar at once.
-pub fn toggle_bossbar() -> bool {
-    let cur = config().progress_bossbar;
-    let on = update_config(|c| c.progress_bossbar = !cur).progress_bossbar;
-    if !on {
-        let worlds: Vec<String> = state().tasks.keys().cloned().collect();
-        for w in &worlds {
-            display::hide(w);
-        }
-    }
-    on
+/// Flips `chat_progress` and returns the new value.
+pub fn toggle_chat_progress() -> bool {
+    let cur = config().chat_progress;
+    update_config(|c| c.chat_progress = !cur).chat_progress
 }
 
 /// Flips `silent` and returns the new value.
@@ -620,7 +611,6 @@ pub fn pause(world: Option<&str>) -> usize {
     for (name, t) in &mut st.tasks {
         if !t.paused && selected(world, name) {
             t.paused = true;
-            display::hide(name);
             n += 1;
         }
     }
@@ -713,7 +703,6 @@ pub fn cancel(world: Option<&str>) -> usize {
     for name in &names {
         if let Some(t) = st.tasks.remove(name) {
             t.cancel.store(true, Ordering::Relaxed);
-            display::hide(name);
         }
     }
     stop_pump_if_idle(&mut st);
@@ -724,9 +713,8 @@ pub fn cancel(world: Option<&str>) -> usize {
 /// Pauses everything and flushes to disk, for plugin unload.
 pub fn shutdown() {
     let mut st = state();
-    for (name, t) in &mut st.tasks {
+    for t in st.tasks.values_mut() {
         t.paused = true;
-        display::hide(name);
     }
     if let Some(id) = st.pump.take() {
         scheduler::cancel_task(id);
@@ -869,7 +857,6 @@ fn world_missing(name: &str) {
         return;
     }
     task.paused = true;
-    display::hide(name);
     log_warn(&msg!(
         "[ChunkLoader] World '{0}' is not loaded, its task is paused and stays saved. Use /chunkloader continue once the world is back.",
         name
@@ -1077,7 +1064,7 @@ async fn step(server: &Server, name: &str) {
     let (finished_line, message, starter) = {
         let mut st = state();
         let (silent, interval) = (st.config.silent, st.config.update_interval as f64);
-        let bossbar = st.config.progress_bossbar;
+        let chat = st.config.chat_progress;
         let log_interval = st.config.log_interval as f64;
         let Some(task) = own_task(&mut st, name, &claim.cancel) else {
             return; // cancelled while the chunks were in flight
@@ -1173,12 +1160,11 @@ async fn step(server: &Server, name: &str) {
             st.tasks.remove(name);
             stop_pump_if_idle(&mut st);
             save(&st);
-            (Some((line, true)), None, starter)
+            (Some(line), None, starter)
         } else if let Some(line) = notice {
-            let ended = task.paused;
             stop_pump_if_idle(&mut st);
             save(&st);
-            (Some((line, ended)), None, starter)
+            (Some(line), None, starter)
         } else {
             let mut message = None;
             let mut log_now = false;
@@ -1186,16 +1172,9 @@ async fn step(server: &Server, name: &str) {
                 task.last_log = t;
                 log_now = true;
             }
-            if !silent && starter.is_some() && t - task.last_msg >= interval {
+            if !silent && chat && starter.is_some() && t - task.last_msg >= interval {
                 task.last_msg = t;
-                message = Some(if bossbar {
-                    Update::Bar(
-                        task.progress.percent() as f32 / 100.0,
-                        bar_title(name, task),
-                    )
-                } else {
-                    Update::Chat(progress_line(name, task))
-                });
+                message = Some(progress_line(name, task));
             }
             if log_now {
                 if !silent {
@@ -1206,42 +1185,13 @@ async fn step(server: &Server, name: &str) {
             (None, message, starter)
         }
     };
-    if let Some((line, ended)) = finished_line {
-        if ended {
-            display::hide(name);
-        }
+    if let Some(line) = finished_line {
         log_info(&line);
         tell(server, starter, &line);
     }
-    match message {
-        Some(Update::Chat(line)) => {
-            display::hide(name);
-            tell(server, starter, &line);
-        }
-        Some(Update::Bar(fraction, title)) => {
-            let color = state().config.bossbar_color;
-            display::show(server, name, starter, fraction, &title, color).await;
-        }
-        None => {}
+    if let Some(line) = message {
+        tell(server, starter, &line);
     }
-}
-
-/// A periodic progress update for the starter.
-enum Update {
-    Chat(Msg),
-    Bar(f32, Msg),
-}
-
-/// Boss bar text: world, percent, ETA and rate, and why the task waits.
-fn bar_title(world: &str, t: &Task) -> Msg {
-    msg!(
-        "ChunkLoader {0}: {1}% | ETA {2} | {3} cps{4}",
-        world,
-        format!("{:.1}", t.progress.percent()),
-        t.progress.eta_msg(),
-        format!("{:.0}", t.progress.rate()),
-        waiting_msg(t),
-    )
 }
 
 /// Generates one chunk unless it already exists. With `only_existing` (world pattern) it does the

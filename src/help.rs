@@ -32,7 +32,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("quiet <seconds>", "Seconds between progress messages"),
     ("silent", "Toggle progress messages"),
-    ("bossbar", "Toggle boss bar or chat progress"),
+    ("chat", "Toggle progress in chat"),
     ("limit <cps>", "Cap chunks per second, 0 = off"),
     ("reload", "Reload data/config.json"),
     ("update", "Check for a new version now"),

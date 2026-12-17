@@ -6,7 +6,7 @@ server, written in Rust.
 It reimplements the behaviour of [Chunky](https://github.com/pop4959/Chunky) (GPL-3.0). It is fresh
 code, not a port of the Java source. Licensed GPL-3.0-or-later, see `LICENSE`.
 
-Status: plugin scheduler regressions pass (117 tests). The disposable-world server regression
+Status: plugin scheduler regressions pass (116 tests). The disposable-world server regression
 passes on an unmodified Pumpkin server. Player/operator permissions with a real client are not yet
 checked.
 
@@ -40,7 +40,7 @@ All under `/chunkloader`, permission `chunkloader:command` (default: operators, 
 | `update` | Check GitHub for a newer release now. |
 | `quiet <seconds>` | Seconds between progress messages (minimum 1). Saved to the config. |
 | `silent` | Toggle progress messages. Saved to the config. |
-| `bossbar` | Toggle progress between the boss bar and chat (`progress_bossbar`). Saved to the config. |
+| `chat` | Toggle periodic progress messages in the starter's chat (`chat_progress`). Saved to the config. |
 | `limit <cps>` | Cap chunks per second per task, `0` = unlimited. Saved to the config. |
 | `help [page]` | Command list, 8 per page. |
 | `world <name>` | Edit the selection. |
@@ -80,7 +80,7 @@ skips a chunk that was still loading.
 With `auto_throttle` (default on) the plugin reads the server's milliseconds per tick (MSPT) once a
 second. Above `max_mspt` (default 40) the window halves; below 80 % of it the window grows again by an
 eighth of `batch_size`. When the window is already 1 and the tick is more than 25 % over the limit,
-the task starts no new chunks for a second. `progress` and the boss bar show
+the task starts no new chunks for a second. `progress` and the chat progress show
 "waiting for the server to catch up" while that happens.
 
 ### Players online
@@ -101,9 +101,8 @@ Pause stops new chunks at once; chunks already in flight finish and are counted.
 chunks already claimed that have not started yet.
 
 Progress is shown to the player who started (or last continued) the task every `update_interval`
-seconds while they are online: in a boss bar with `progress_bossbar` (default), otherwise as chat
-messages. The bar is removed when the task finishes, pauses or is cancelled, and sent again after the
-player rejoins. The completion message goes to them in chat. The server log gets the line
+seconds in chat while they are online (`chat_progress`, `/chunkloader chat`). The completion message
+always goes to them. The server log gets the line
 every `log_interval` seconds (default 5) (console starters see only the log). Tasks restored from disk have no player starter.
 `silent` turns off the periodic messages and log lines, the completion message stays. Format:
 `[ChunkLoader] Task running for <world>. Processed: N chunks (P%), ETA: ..., Rate: X cps, Current: x, z`.
@@ -129,7 +128,7 @@ All patterns except `csv` yield exactly the chunks inside the selected shape. `s
 `data/config.json` is created with the defaults on first load. It is JSON with `//` comments: each
 key has a short explanation above it (`//` and `/* */` comments are allowed anywhere). Missing or
 wrongly typed keys use the default, unknown keys are ignored, invalid JSON logs a warning and uses
-the defaults. A file from an older version that lacks keys or the explanations is rewritten on load
+the defaults. A file from an older version that lacks keys, has removed keys or lacks the explanations is rewritten on load
 and on `reload`: its own values stay, new keys are added with their defaults and the comments are
 written in (unknown keys and your own comments are dropped).
 
@@ -137,7 +136,8 @@ written in (unknown keys and your own comments are dropped).
 | --- | --- | --- |
 | `continue_on_restart` | `false` | Saved tasks resume automatically when the plugin loads. |
 | `force_load_existing_chunks` | `false` | Also load chunks that already exist (the default only generates missing ones). |
-| `silent` | `false` | No periodic progress messages. |
+| `silent` | `false` | No periodic progress messages (chat and log). |
+| `chat_progress` | `true` | Periodic progress messages in the starter's chat. |
 | `update_interval` | `1` | Seconds between progress messages to the starter, at least 1. |
 | `batch_size` | `32` | Chunks in flight per task, 1 to 256. |
 | `rate_limit` | `0` | Chunks per second per task, 0 = unlimited. |
@@ -145,11 +145,9 @@ written in (unknown keys and your own comments are dropped).
 | `max_mspt` | `40` | Milliseconds per tick above which the throttle backs off, 10 to 1000. |
 | `players_online` | `"ignore"` | `ignore`, `pause` or `slow` while players are online, see Players online. |
 | `players_online_rate_limit` | `10` | Chunks per second per task in `slow` mode, at least 1. |
-| `progress_bossbar` | `true` | Progress in a boss bar instead of chat messages. |
 | `update_check` | `true` | Ask GitHub once a day whether a newer release exists, see Update check. |
 | `players_online_min` | `1` | Players that must be online before `players_online` pauses or slows tasks. |
 | `log_interval` | `5` | Seconds between progress lines in the server log, at least 1. |
-| `bossbar_color` | `"green"` | `pink`, `blue`, `red`, `green`, `yellow`, `purple` or `white`. |
 | `default_radius` | `500` | Radius in blocks of a new selection. |
 | `default_shape` | `"square"` | Shape of a new selection. |
 | `default_pattern` | `"concentric"` | Pattern of a new selection (not `csv`). |
@@ -265,5 +263,5 @@ Linux builds with Linux builds. The real-server regression tests are kept outsid
 - `src/lang.rs` message templates and the Czech translations
 - `src/task.rs` scheduler, tested on the host through `src/task_test_support.rs`
 - `src/update.rs` release JSON parsing and version comparison
-- `src/commands.rs`, `src/plugin.rs`, `src/display.rs` (boss bar), `src/http.rs` (wasi:http GET),
+- `src/commands.rs`, `src/plugin.rs`, `src/http.rs` (wasi:http GET),
   `src/updater.rs` (scheduled check, join notice) wasm-only glue

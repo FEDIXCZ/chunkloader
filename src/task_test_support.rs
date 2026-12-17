@@ -133,30 +133,3 @@ pub mod scheduler {
     }
     pub fn cancel_task(_: u32) {}
 }
-
-pub mod display {
-    use super::*;
-    use crate::task::Starter;
-    /// Bar updates as (world, percent, title), and hidden worlds.
-    pub static SHOWN: Mutex<Vec<(String, u32, String)>> = Mutex::new(Vec::new());
-    pub static HIDDEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    pub async fn show(
-        _: &Server,
-        world: &str,
-        starter: Starter,
-        fraction: f32,
-        title: &crate::lang::Msg,
-        _: crate::config::BarColor,
-    ) {
-        if starter.is_some() {
-            SHOWN.lock().unwrap().push((
-                world.into(),
-                (fraction * 100.0).round() as u32,
-                title.to_string(),
-            ));
-        }
-    }
-    pub fn hide(world: &str) {
-        HIDDEN.lock().unwrap().push(world.into());
-    }
-}
