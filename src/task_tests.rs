@@ -460,3 +460,42 @@ fn spiral_restart_resumes_after_the_saved_last_chunk() {
         .collect();
     assert_eq!(loads, all);
 }
+
+#[test]
+fn progress_goes_to_the_boss_bar_and_is_hidden_on_cancel() {
+    let _guard = setup();
+    display::SHOWN.lock().unwrap().clear();
+    display::HIDDEN.lock().unwrap().clear();
+    state().config.batch_size = 1;
+    let mut s = spec();
+    s.radius_x = 10;
+    let mut task = new_task(s, None, false, now(), Some((1, 2)), 0);
+    task.last_msg = -10.0;
+    state().tasks.insert("world".into(), task);
+    let server = server();
+    tick(&server);
+    let shown = display::SHOWN.lock().unwrap().clone();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].0, "world");
+    assert!(shown[0].2.contains("ChunkLoader world"));
+    assert!(server.0.0.lock().unwrap().messages.is_empty());
+    assert_eq!(cancel(Some("world")), 1);
+    assert_eq!(display::HIDDEN.lock().unwrap().clone(), vec!["world"]);
+}
+
+#[test]
+fn chat_progress_when_the_boss_bar_is_off() {
+    let _guard = setup();
+    state().config.progress_bossbar = false;
+    state().config.batch_size = 1;
+    let mut s = spec();
+    s.radius_x = 10;
+    let mut task = new_task(s, None, false, now(), Some((1, 2)), 0);
+    task.last_msg = -10.0;
+    state().tasks.insert("world".into(), task);
+    let server = server();
+    tick(&server);
+    let messages = server.0.0.lock().unwrap().messages.clone();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("running for world"));
+}

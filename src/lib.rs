@@ -16,6 +16,8 @@ pub mod shape;
 #[cfg(target_family = "wasm")]
 mod commands;
 #[cfg(target_family = "wasm")]
+mod display;
+#[cfg(target_family = "wasm")]
 mod plugin;
 #[cfg(any(target_family = "wasm", test))]
 #[cfg_attr(all(test, not(target_family = "wasm")), allow(dead_code))]

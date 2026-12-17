@@ -16,8 +16,10 @@ use std::{
     time::Instant,
 };
 
+#[cfg(target_family = "wasm")]
+use crate::display;
 #[cfg(all(test, not(target_family = "wasm")))]
-use crate::task_test_support::{Server, TextComponent, World, fs, scheduler, uuid::Uuid};
+use crate::task_test_support::{Server, TextComponent, World, display, fs, scheduler, uuid::Uuid};
 use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
 #[cfg(target_family = "wasm")]
 use pumpkin_plugin_api::{Server, TextComponent, World, scheduler, uuid::Uuid};
@@ -535,6 +537,7 @@ pub fn pause(world: Option<&str>) -> usize {
     for (name, t) in &mut st.tasks {
         if !t.paused && selected(world, name) {
             t.paused = true;
+            display::hide(name);
             n += 1;
         }
     }
@@ -626,6 +629,7 @@ pub fn cancel(world: Option<&str>) -> usize {
     for name in &names {
         if let Some(t) = st.tasks.remove(name) {
             t.cancel.store(true, Ordering::Relaxed);
+            display::hide(name);
         }
     }
     stop_pump_if_idle(&mut st);
@@ -636,8 +640,9 @@ pub fn cancel(world: Option<&str>) -> usize {
 /// Pauses everything and flushes to disk, for plugin unload.
 pub fn shutdown() {
     let mut st = state();
-    for t in st.tasks.values_mut() {
+    for (name, t) in &mut st.tasks {
         t.paused = true;
+        display::hide(name);
     }
     if let Some(id) = st.pump.take() {
         scheduler::cancel_task(id);
@@ -754,6 +759,7 @@ fn world_missing(name: &str) {
         return;
     }
     task.paused = true;
+    display::hide(name);
     tracing::warn!(
         "[ChunkLoader] World '{name}' is not loaded, its task is paused and stays saved. Use /chunkloader continue once the world is back."
     );
@@ -959,6 +965,7 @@ async fn step(server: &Server, name: &str) {
     let (finished_line, message, starter) = {
         let mut st = state();
         let (silent, interval) = (st.config.silent, st.config.update_interval as f64);
+        let bossbar = st.config.progress_bossbar;
         let Some(task) = own_task(&mut st, name, &claim.cancel) else {
             return; // cancelled while the chunks were in flight
         };
@@ -1041,11 +1048,12 @@ async fn step(server: &Server, name: &str) {
             st.tasks.remove(name);
             stop_pump_if_idle(&mut st);
             save(&st);
-            (Some(line), None, starter)
-        } else if notice.is_some() {
+            (Some((line, true)), None, starter)
+        } else if let Some(line) = notice {
+            let ended = task.paused;
             stop_pump_if_idle(&mut st);
             save(&st);
-            (notice, None, starter)
+            (Some((line, ended)), None, starter)
         } else {
             let mut message = None;
             let mut log_now = false;
@@ -1055,7 +1063,14 @@ async fn step(server: &Server, name: &str) {
             }
             if !silent && starter.is_some() && t - task.last_msg >= interval {
                 task.last_msg = t;
-                message = Some(progress_line(name, task));
+                message = Some(if bossbar {
+                    Update::Bar(
+                        task.progress.percent() as f32 / 100.0,
+                        bar_title(name, task),
+                    )
+                } else {
+                    Update::Chat(progress_line(name, task))
+                });
             }
             if log_now {
                 if !silent {
@@ -1066,13 +1081,40 @@ async fn step(server: &Server, name: &str) {
             (None, message, starter)
         }
     };
-    if let Some(line) = finished_line {
+    if let Some((line, ended)) = finished_line {
+        if ended {
+            display::hide(name);
+        }
         tracing::info!("{line}");
         tell(server, starter, &line);
     }
-    if let Some(line) = message {
-        tell(server, starter, &line);
+    match message {
+        Some(Update::Chat(line)) => {
+            display::hide(name);
+            tell(server, starter, &line);
+        }
+        Some(Update::Bar(fraction, title)) => {
+            display::show(server, name, starter, fraction, &title).await;
+        }
+        None => {}
     }
+}
+
+/// A periodic progress update for the starter.
+enum Update {
+    Chat(String),
+    Bar(f32, String),
+}
+
+/// Boss bar text: world, percent, ETA and rate, and why the task waits.
+fn bar_title(world: &str, t: &Task) -> String {
+    let waiting = t.waiting.map_or_else(String::new, |w| format!(" ({w})"));
+    format!(
+        "ChunkLoader {world}: {:.1}% | ETA {} | {:.0} cps{waiting}",
+        t.progress.percent(),
+        t.progress.eta_text(),
+        t.progress.rate(),
+    )
 }
 
 /// Generates one chunk unless it already exists. With `only_existing` (world pattern) it does the
