@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 
 /// Samples older than this many seconds are dropped from the rate window.
 pub const WINDOW_SECS: f64 = 30.0;
+const MERGE_SECS: f64 = 0.25;
 
 #[derive(Clone, Debug)]
 pub struct Progress {
@@ -36,6 +37,12 @@ impl Progress {
     /// Records the new processed count at time `now`.
     pub fn record(&mut self, now: f64, processed: u64) {
         self.processed = processed;
+        // Chunks finish one by one; samples closer than this are merged to keep the window small.
+        let n = self.samples.len();
+        if n >= 2 && now - self.samples[n - 2].0 < MERGE_SECS {
+            self.samples[n - 1] = (now, processed);
+            return;
+        }
         self.samples.push_back((now, processed));
         while self.samples.len() > 2 {
             match self.samples.front() {
@@ -85,9 +92,11 @@ impl Progress {
         Some((remaining as f64 / rate).ceil() as u64)
     }
 
-    pub fn eta_text(&self) -> String {
-        self.eta_secs()
-            .map_or_else(|| "unknown".to_string(), format_duration)
+    pub fn eta_msg(&self) -> crate::lang::Msg {
+        self.eta_secs().map_or_else(
+            || crate::msg!("unknown"),
+            |s| crate::lang::Msg::Text(format_duration(s)),
+        )
     }
 }
 
@@ -133,7 +142,7 @@ mod tests {
         p.record(10.0, 200);
         assert!((p.rate() - 20.0).abs() < 1e-9);
         assert_eq!(p.eta_secs(), Some(40));
-        assert_eq!(p.eta_text(), "40s");
+        assert_eq!(p.eta_msg().to_string(), "40s");
     }
 
     #[test]
@@ -155,7 +164,7 @@ mod tests {
     fn zero_rate_has_no_eta() {
         let p = Progress::new(100, 0, 0.0);
         assert_eq!(p.eta_secs(), None);
-        assert_eq!(p.eta_text(), "unknown");
+        assert_eq!(p.eta_msg().to_string(), "unknown");
         let done = Progress::new(100, 100, 0.0);
         assert_eq!(done.eta_secs(), Some(0));
     }

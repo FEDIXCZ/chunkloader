@@ -4,7 +4,11 @@ use std::{collections::HashSet, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::shape::{Poly, Region};
+use crate::{
+    lang::Msg,
+    msg,
+    shape::{Poly, Region},
+};
 
 /// Chunks per region side (a region file holds 32 x 32 chunks).
 const REGION: i64 = 32;
@@ -48,7 +52,7 @@ impl Pattern {
 }
 
 impl FromStr for Pattern {
-    type Err = String;
+    type Err = Msg;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
@@ -60,8 +64,9 @@ impl FromStr for Pattern {
             "region" => Ok(Self::Region),
             "csv" => Ok(Self::Csv),
             "world" => Ok(Self::World),
-            other => Err(format!(
-                "unknown pattern '{other}', expected one of: {}",
+            other => Err(msg!(
+                "unknown pattern '{0}', expected one of: {1}",
+                other,
                 Self::ALL_NAMES
             )),
         }
@@ -72,27 +77,29 @@ impl FromStr for Pattern {
 pub fn parse_pattern_args(
     name: &str,
     value: Option<&str>,
-) -> Result<(Pattern, Option<String>), String> {
+) -> Result<(Pattern, Option<String>), Msg> {
     let pattern: Pattern = name.parse()?;
     if pattern == Pattern::Csv {
-        let file = value.ok_or("pattern csv needs a file name: pattern csv <name>")?;
+        let file =
+            value.ok_or_else(|| msg!("pattern csv needs a file name: pattern csv <name>"))?;
         validate_csv_name(file)?;
         Ok((pattern, Some(file.to_string())))
     } else if value.is_some() {
-        Err(format!("pattern {} takes no value", pattern.name()))
+        Err(msg!("pattern {0} takes no value", pattern.name()))
     } else {
         Ok((pattern, None))
     }
 }
 
 /// Rejects names that could leave the data folder.
-pub fn validate_csv_name(name: &str) -> Result<(), String> {
+pub fn validate_csv_name(name: &str) -> Result<(), Msg> {
     if name.is_empty() {
-        return Err("CSV file name is empty".into());
+        return Err(msg!("CSV file name is empty"));
     }
     if name.contains('/') || name.contains('\\') || name.contains("..") || name.contains(':') {
-        return Err(format!(
-            "invalid CSV file name '{name}': must not contain /, \\, : or .."
+        return Err(msg!(
+            "invalid CSV file name '{0}': must not contain /, \\, : or ..",
+            name
         ));
     }
     Ok(())
@@ -105,7 +112,7 @@ pub fn csv_path(name: &str) -> String {
 
 /// Parses `x,z` chunk lines. Blank lines and lines starting with `#` are ignored, duplicates
 /// are dropped (first occurrence wins).
-pub fn parse_csv(text: &str) -> Result<Vec<(i32, i32)>, String> {
+pub fn parse_csv(text: &str) -> Result<Vec<(i32, i32)>, Msg> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (i, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
@@ -114,9 +121,10 @@ pub fn parse_csv(text: &str) -> Result<Vec<(i32, i32)>, String> {
             continue;
         }
         let bad = || {
-            format!(
-                "line {}: expected 'x,z' chunk coordinates, got '{line}'",
-                i + 1
+            msg!(
+                "line {0}: expected 'x,z' chunk coordinates, got '{1}'",
+                i + 1,
+                line
             )
         };
         let (a, b) = line.split_once(',').ok_or_else(bad)?;
@@ -436,6 +444,72 @@ impl Raw {
         }
     }
 
+    /// Same as calling [`Self::next_offset`] `n` times, in O(1) for concentric and in
+    /// O(segments) for spiral.
+    fn advance(&mut self, n: u64) {
+        match self {
+            Self::Concentric {
+                radius,
+                ring,
+                index,
+                done,
+            } => {
+                if n == 0 || *done {
+                    return;
+                }
+                // Points before ring r: (2r - 1)^2, so ring r starts at (2r - 1)^2.
+                let side = 2 * u64::from(radius.unsigned_abs()) + 1;
+                if n >= side * side {
+                    *done = true;
+                    return;
+                }
+                let r = n.isqrt().div_ceil(2);
+                let start = (2 * r - 1) * (2 * r - 1);
+                // r <= radius and the offset is below 8r, both fit i32.
+                *ring = r as i32;
+                *index = (n - start) as i32;
+            }
+            Self::Spiral {
+                x,
+                z,
+                dir,
+                seg_len,
+                seg_left,
+                second_leg,
+                remaining,
+                started,
+            } => {
+                let mut n = n.min(*remaining);
+                if n > 0 && !*started {
+                    *started = true;
+                    *remaining -= 1;
+                    n -= 1;
+                }
+                while n > 0 {
+                    let step = n.min(u64::from(seg_left.unsigned_abs()));
+                    let d = step as i32;
+                    match *dir {
+                        0 => *x += d,
+                        1 => *z += d,
+                        2 => *x -= d,
+                        _ => *z -= d,
+                    }
+                    *seg_left -= d;
+                    *remaining -= step;
+                    n -= step;
+                    if *seg_left == 0 {
+                        *dir = (*dir + 1) % 4;
+                        if *second_leg {
+                            *seg_len += 1;
+                        }
+                        *second_leg = !*second_leg;
+                        *seg_left = *seg_len;
+                    }
+                }
+            }
+        }
+    }
+
     fn next_offset(&mut self) -> Option<(i32, i32)> {
         match self {
             Self::Concentric {
@@ -634,6 +708,34 @@ impl ChunkIterator {
             }
         }
         self
+    }
+
+    /// Positions a concentric or spiral iterator right after the chunk `last`, so a saved task
+    /// resumes without walking every processed position. Ring `r` of the square starts after
+    /// `(2r - 1)^2` points in both orders, so only that ring is walked. `None` for other
+    /// patterns or a chunk outside the square, the caller then falls back to
+    /// [`Self::skip_first`].
+    #[must_use]
+    pub fn resume_after(mut self, last: (i32, i32)) -> Option<Self> {
+        let Source::Offsets(raw) = &mut self.source else {
+            return None;
+        };
+        let dx = i64::from(last.0) - i64::from(self.region.center_x);
+        let dz = i64::from(last.1) - i64::from(self.region.center_z);
+        let r = dx.unsigned_abs().max(dz.unsigned_abs());
+        if r > u64::from(self.region.extent().unsigned_abs()) {
+            return None;
+        }
+        if r > 0 {
+            raw.advance((2 * r - 1) * (2 * r - 1));
+        }
+        for _ in 0..=8 * r {
+            let (ox, oz) = raw.next_offset()?;
+            if (i64::from(ox), i64::from(oz)) == (dx, dz) {
+                return Some(self);
+            }
+        }
+        None
     }
 
     fn next_absolute(&mut self) -> Option<(i64, i64)> {
@@ -929,8 +1031,13 @@ mod tests {
     #[test]
     fn csv_parser_reports_line_numbers() {
         let err = parse_csv("1,2\n# c\n\nabc\n").unwrap_err();
-        assert!(err.starts_with("line 4:"), "{err}");
-        assert!(parse_csv("1,2\n3\n").unwrap_err().starts_with("line 2:"));
+        assert!(err.to_string().starts_with("line 4:"), "{err}");
+        assert!(
+            parse_csv("1,2\n3\n")
+                .unwrap_err()
+                .to_string()
+                .starts_with("line 2:")
+        );
         assert!(parse_csv("1,2,3\n").is_err());
         assert!(parse_csv("1,99999999999\n").is_err());
     }
@@ -972,5 +1079,72 @@ mod tests {
         for p in PATTERNS {
             assert_eq!(p.name().parse::<Pattern>().unwrap(), p);
         }
+    }
+
+    #[test]
+    fn resume_after_matches_skip_first_for_offset_patterns() {
+        let shapes = [
+            Shape::Square,
+            Shape::Circle,
+            Shape::Star,
+            Shape::Triangle,
+            Shape::Rectangle,
+        ];
+        for pattern in [Pattern::Concentric, Pattern::Spiral] {
+            for shape in shapes {
+                for (rx, rz) in [(0, 0), (1, 1), (4, 2), (7, 7)] {
+                    let region = Region::new(shape, 3, -5, rx, rz);
+                    let full: Vec<_> = ChunkIterator::new(region, pattern).collect();
+                    for k in 1..=full.len() {
+                        let resumed: Vec<_> = ChunkIterator::new(region, pattern)
+                            .resume_after(full[k - 1])
+                            .expect("a yielded chunk is inside the square")
+                            .collect();
+                        assert_eq!(resumed, full[k..], "{pattern:?} {shape:?} {rx} {rz} {k}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resume_after_refuses_other_patterns_and_far_chunks() {
+        let region = Region::uniform(Shape::Square, 0, 0, 3);
+        assert!(
+            ChunkIterator::new(region, Pattern::Loop)
+                .resume_after((0, 0))
+                .is_none()
+        );
+        assert!(
+            ChunkIterator::new(region, Pattern::Spiral)
+                .resume_after((4, 0))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn raw_advance_matches_stepping() {
+        for pattern in [Pattern::Concentric, Pattern::Spiral] {
+            for n in 0..140 {
+                let mut stepped = Raw::new(pattern, 5);
+                for _ in 0..n {
+                    stepped.next_offset();
+                }
+                let mut jumped = Raw::new(pattern, 5);
+                jumped.advance(n);
+                let a: Vec<_> = std::iter::from_fn(|| stepped.next_offset()).collect();
+                let b: Vec<_> = std::iter::from_fn(|| jumped.next_offset()).collect();
+                assert_eq!(a, b, "{pattern:?} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn resume_is_fast_on_huge_regions() {
+        let region = Region::uniform(Shape::Circle, 0, 0, 1_000_000);
+        let it = ChunkIterator::new(region, Pattern::Spiral)
+            .resume_after((-500_000, 500_000))
+            .unwrap();
+        assert_eq!(it.take(2).count(), 2);
     }
 }

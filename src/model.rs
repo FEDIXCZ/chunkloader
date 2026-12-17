@@ -4,33 +4,37 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     iterator::{ChunkIterator, Pattern},
+    lang::Msg,
+    msg,
     shape::{Poly, Region, Shape},
 };
-
-/// Largest world border diameter (blocks) that tasks scanning the border accept.
-pub const MAX_BORDER_DIAMETER: f64 = 100_000.0;
 
 /// Largest selection radius in blocks, on either axis.
 pub const MAX_RADIUS_BLOCKS: i32 = 30_000_000;
 
 /// Rejects radii that would make a task absurdly large.
-pub fn check_radius(blocks: i32) -> Result<(), String> {
+pub fn check_radius(blocks: i32) -> Result<(), Msg> {
     if blocks <= MAX_RADIUS_BLOCKS {
         Ok(())
     } else {
-        Err(format!(
-            "The radius {blocks} is too large, the limit is {MAX_RADIUS_BLOCKS} blocks."
+        Err(msg!(
+            "The radius {0} is too large, the limit is {1} blocks.",
+            blocks,
+            MAX_RADIUS_BLOCKS
         ))
     }
 }
 
-/// Checks that a world border is small enough to scan or iterate.
-pub fn check_border(diameter: f64) -> Result<(), String> {
-    if diameter.is_finite() && diameter <= MAX_BORDER_DIAMETER {
+/// Checks that a world border is small enough to scan or iterate. `max` is the configured
+/// `max_border_diameter`.
+pub fn check_border(diameter: f64, max: u32) -> Result<(), Msg> {
+    if diameter.is_finite() && diameter <= f64::from(max) {
         Ok(())
     } else {
-        Err(format!(
-            "The world border is too large ({diameter:.0} blocks, limit {MAX_BORDER_DIAMETER:.0}). Set a world border first."
+        Err(msg!(
+            "The world border is too large ({0} blocks, limit {1}). Set a world border first.",
+            format!("{diameter:.0}"),
+            max
         ))
     }
 }
@@ -181,11 +185,11 @@ impl Selection {
     }
 
     /// Radius text for messages: both radii when they differ and the shape uses both.
-    pub fn radius_text(&self) -> String {
+    pub fn radius_text(&self) -> Msg {
         if self.shape.uses_two_radii() && self.radius_x != self.radius_z {
-            format!("{} x {} blocks (x by z)", self.radius_x, self.radius_z)
+            msg!("{0} x {1} blocks (x by z)", self.radius_x, self.radius_z)
         } else {
-            format!("{} blocks", self.radius_x)
+            msg!("{0} blocks", self.radius_x)
         }
     }
 
@@ -210,6 +214,7 @@ impl Selection {
             retry: Vec::new(),
             csv_len: None,
             csv_hash: None,
+            last: None,
         }
     }
 }
@@ -240,6 +245,10 @@ pub struct TaskSpec {
     /// Length and hash of the csv list when the task started, see [`csv_fingerprint`].
     pub csv_len: Option<u64>,
     pub csv_hash: Option<u64>,
+    /// Last chunk of the processed prefix. Concentric and spiral tasks resume right after it
+    /// instead of walking every processed position again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last: Option<(i32, i32)>,
 }
 
 #[derive(Deserialize)]
@@ -267,6 +276,8 @@ struct RawTaskSpec {
     csv_len: Option<u64>,
     #[serde(default)]
     csv_hash: Option<u64>,
+    #[serde(default)]
+    last: Option<(i32, i32)>,
 }
 
 impl From<RawTaskSpec> for TaskSpec {
@@ -287,6 +298,7 @@ impl From<RawTaskSpec> for TaskSpec {
             retry: r.retry,
             csv_len: r.csv_len,
             csv_hash: r.csv_hash,
+            last: r.last,
         }
     }
 }
@@ -309,6 +321,12 @@ impl TaskSpec {
             (Pattern::Csv, list) => ChunkIterator::from_list(list.unwrap_or_default()),
             _ => ChunkIterator::new(self.region(), self.pattern),
         };
+        if self.processed > 0
+            && let Some(last) = self.last
+            && let Some(resumed) = it.clone().resume_after(last)
+        {
+            return resumed;
+        }
         it.skip_first(self.processed)
     }
 
@@ -560,12 +578,12 @@ mod tests {
     #[test]
     fn radius_text_shows_both_when_different() {
         let mut s = Selection::default();
-        assert_eq!(s.radius_text(), "500 blocks");
+        assert_eq!(s.radius_text().to_string(), "500 blocks");
         s.shape = Shape::Rectangle;
         s.radius_z = 100;
-        assert_eq!(s.radius_text(), "500 x 100 blocks (x by z)");
+        assert_eq!(s.radius_text().to_string(), "500 x 100 blocks (x by z)");
         s.shape = Shape::Circle;
-        assert_eq!(s.radius_text(), "500 blocks");
+        assert_eq!(s.radius_text().to_string(), "500 blocks");
     }
 
     #[test]
@@ -764,14 +782,14 @@ mod tests {
 
     #[test]
     fn border_limit() {
-        assert!(check_border(1000.0).is_ok());
-        assert!(check_border(100_000.0).is_ok());
-        assert!(check_border(100_001.0).is_err());
-        assert!(check_border(5.9e7).is_err());
-        assert!(check_border(f64::INFINITY).is_err());
-        assert!(check_border(f64::NAN).is_err());
+        assert!(check_border(1000.0, 100_000).is_ok());
+        assert!(check_border(100_000.0, 100_000).is_ok());
+        assert!(check_border(100_001.0, 100_000).is_err());
+        assert!(check_border(5.9e7, 100_000).is_err());
+        assert!(check_border(f64::INFINITY, 100_000).is_err());
+        assert!(check_border(f64::NAN, 100_000).is_err());
         assert!(
-            check_border(5.9e7)
+            check_border(5.9e7, 100_000)
                 .unwrap_err()
                 .contains("Set a world border first")
         );

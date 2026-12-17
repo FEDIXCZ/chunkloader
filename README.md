@@ -6,7 +6,7 @@ server, written in Rust.
 It reimplements the behaviour of [Chunky](https://github.com/pop4959/Chunky) (GPL-3.0). It is fresh
 code, not a port of the Java source. Licensed GPL-3.0-or-later, see `LICENSE`.
 
-Status: plugin scheduler regressions pass (92 tests). The disposable-world server regression
+Status: plugin scheduler regressions pass (116 tests). The disposable-world server regression
 passes on an unmodified Pumpkin server. Player/operator permissions with a real client are not yet
 checked.
 
@@ -18,7 +18,11 @@ plugins, so no special server build is needed. The plugin is built and tested ag
 commit `6f6321a824462476d958f854b29c11bf005e6993`. Older Pumpkin builds without the `plugin-v0_2`
 feature refuse the plugin.
 
-The plugin requests `fs.read.data` and `fs.write.data` to save tasks and configuration.
+The plugin requests `fs.read.data` and `fs.write.data` to save tasks and configuration, and
+`http.outbound` for the update check (see Update check). Pumpkin asks the server console to approve
+these permissions when a plugin version with a new permission list loads for the first time
+(unless `ask_permission_confirmation` is off) and remembers the answer. Refusing them stops the
+plugin from loading, so 0.3.0 needs that one approval after the update from 0.2.0.
 
 ## Commands
 
@@ -33,8 +37,10 @@ All under `/chunkloader`, permission `chunkloader:command` (default: operators, 
 | `progress` | Print the state of every task (generate and trim). |
 | `trim [world] [shape] [centerX] [centerZ] [radius] [radiusZ] [inside\|outside]` | Delete generated chunks outside (default) or inside the selection. See Trim below. Needs `/chunkloader confirm`. |
 | `reload` | Reload `data/config.json`. |
+| `update` | Check GitHub for a newer release now. |
 | `quiet <seconds>` | Seconds between progress messages (minimum 1). Saved to the config. |
 | `silent` | Toggle progress messages. Saved to the config. |
+| `chat` | Toggle periodic progress messages in the starter's chat (`chat_progress`). Saved to the config. |
 | `limit <cps>` | Cap chunks per second per task, `0` = unlimited. Saved to the config. |
 | `help [page]` | Command list, 8 per page. |
 | `world <name>` | Edit the selection. |
@@ -52,8 +58,8 @@ vertex pointing north (-z); the star has an inner radius of 0.382 times the oute
 its center point is inside or on the edge. Old saved tasks with a single `radius` still load.
 
 Each sender has their own selection (keyed by player UUID, the console and other non-players share
-one). Defaults: center 0,0, radius 500 blocks, square,
-concentric, and the sender's world (or the first world for the console).
+one). Defaults: center 0,0, radius `default_radius` (500 blocks), `default_shape` (square),
+`default_pattern` (concentric), and the sender's world (or the first world for the console).
 Block coordinates become chunks as in Chunky: center block to chunk (floor of /16), radius
 `ceil(blocks / 16)`.
 
@@ -61,11 +67,29 @@ Block coordinates become chunks as in Chunky: center block to chunk (floor of /1
 
 The Pumpkin SDK has no spawn primitive that outlives a callback, so the work is driven by one
 repeating scheduler task (`schedule_repeating_task`, every tick). It exists only while at least
-one task is running. Each tick, for every running world, it takes up to `batch_size` chunks (default 32)
-from the iterator and awaits them concurrently (`join_all`). That is also the in-flight limit. With a
-rate limit, a per-task token bucket (one second of burst) lowers the batch to the tokens available.
-A `busy` flag prevents overlapping batches for one task, because the SDK may start a new run
-while the previous one is suspended.
+one task is running. Each tick, every running world is topped up to its window of chunks in flight
+(`batch_size`, default 32) and the new chunks are awaited concurrently. Runs overlap: each chunk is
+recorded as soon as it finishes, and the next tick refills its slot, so one slow chunk does not hold
+up the others. Worlds run side by side. With a rate limit, a per-task token bucket (one second of
+burst) lowers the number of new chunks to the tokens available. Every claimed chunk gets a sequence
+number and only the contiguous prefix of finished chunks counts as processed, so a restart never
+skips a chunk that was still loading.
+
+### Lag throttle
+
+With `auto_throttle` (default on) the plugin reads the server's milliseconds per tick (MSPT) once a
+second. Above `max_mspt` (default 40) the window halves; below 80 % of it the window grows again by an
+eighth of `batch_size`. When the window is already 1 and the tick is more than 25 % over the limit,
+the task starts no new chunks for a second. `progress` and the chat progress show
+"waiting for the server to catch up" while that happens.
+
+### Players online
+
+`players_online` decides what running tasks do while at least `players_online_min` players (default 1) are online: `ignore` (default) runs as
+usual, `pause` starts no new chunks until the server is empty again (chunks in flight still finish),
+`slow` caps each task at `players_online_rate_limit` chunks per second (default 10, or the lower
+`rate_limit`). The task stays running in both modes and continues at full speed on its own once the
+last player leaves.
 
 For each chunk the plugin calls `is-chunk-generated`, and only if it is missing `load-chunk(x, z, true)`.
 The returned chunk handle is dropped at once, because the host only gives the plugin a weak reference.
@@ -73,12 +97,13 @@ If a required load returns no chunk, the task pauses with its coordinates and sa
 prefix. It cannot report completion with that missing chunk. Continue retries the failed position and
 remaining batch before advancing; restart reconstructs the same checkpoint.
 
-Pause takes effect at the next batch boundary. Cancel also stops chunks of a batch already in flight
-that have not started yet.
+Pause stops new chunks at once; chunks already in flight finish and are counted. Cancel also stops
+chunks already claimed that have not started yet.
 
-Progress is sent to the player who started (or last continued) the task every `update_interval`
-seconds while they are online, and the completion message goes to them too. The server log gets the line
-every 5 s (console starters see only the log). Tasks restored from disk have no player starter.
+Progress is shown to the player who started (or last continued) the task every `update_interval`
+seconds in chat while they are online (`chat_progress`, `/chunkloader chat`). The completion message
+always goes to them. The server log gets the line
+every `log_interval` seconds (default 5) (console starters see only the log). Tasks restored from disk have no player starter.
 `silent` turns off the periodic messages and log lines, the completion message stays. Format:
 `[ChunkLoader] Task running for <world>. Processed: N chunks (P%), ETA: ..., Rate: X cps, Current: x, z`.
 `/chunkloader progress` prints the same line for every task. Totals are computed once per task.
@@ -100,17 +125,34 @@ All patterns except `csv` yield exactly the chunks inside the selected shape. `s
 
 ## Config
 
-`data/config.json` is created with the defaults on first load. Missing or wrongly typed keys use the
-default, unknown keys are ignored, invalid JSON logs a warning and uses the defaults.
+`data/config.json` is created with the defaults on first load. It is JSON with `//` comments: each
+key has a short explanation above it (`//` and `/* */` comments are allowed anywhere). Missing or
+wrongly typed keys use the default, unknown keys are ignored, invalid JSON logs a warning and uses
+the defaults. A file from an older version that lacks keys, has removed keys or lacks the explanations is rewritten on load
+and on `reload`: its own values stay, new keys are added with their defaults and the comments are
+written in (unknown keys and your own comments are dropped).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `continue_on_restart` | `false` | Saved tasks resume automatically when the plugin loads. |
 | `force_load_existing_chunks` | `false` | Also load chunks that already exist (the default only generates missing ones). |
-| `silent` | `false` | No periodic progress messages. |
+| `silent` | `false` | No periodic progress messages (chat and log). |
+| `chat_progress` | `true` | Periodic progress messages in the starter's chat. |
 | `update_interval` | `1` | Seconds between progress messages to the starter, at least 1. |
 | `batch_size` | `32` | Chunks in flight per task, 1 to 256. |
 | `rate_limit` | `0` | Chunks per second per task, 0 = unlimited. |
+| `auto_throttle` | `true` | Shrink the chunks in flight while the server lags, see Lag throttle. |
+| `max_mspt` | `40` | Milliseconds per tick above which the throttle backs off, 10 to 1000. |
+| `players_online` | `"ignore"` | `ignore`, `pause` or `slow` while players are online, see Players online. |
+| `players_online_rate_limit` | `10` | Chunks per second per task in `slow` mode, at least 1. |
+| `update_check` | `true` | Ask GitHub once a day whether a newer release exists, see Update check. |
+| `players_online_min` | `1` | Players that must be online before `players_online` pauses or slows tasks. |
+| `log_interval` | `5` | Seconds between progress lines in the server log, at least 1. |
+| `default_radius` | `500` | Radius in blocks of a new selection. |
+| `default_shape` | `"square"` | Shape of a new selection. |
+| `default_pattern` | `"concentric"` | Pattern of a new selection (not `csv`). |
+| `max_border_diameter` | `100000` | Largest world border (blocks) that `trim outside` and the `world` pattern scan, 1000 to 60000000. |
+| `language` | `"en"` | Language of console replies and log lines: `en` or `cs`. Players always get their client language (Czech for `cs_*` clients, English otherwise). |
 
 ## Trim
 
@@ -119,7 +161,7 @@ it scans a known area:
 
 - `outside` (default): scans the square covering the world border and deletes every generated chunk
   that is not inside the selection. It refuses with "Set a world border first" when the border diameter is
-  above 100000 blocks.
+  above `max_border_diameter` (default 100000 blocks).
 - `inside`: scans only the selection and deletes every generated chunk in it.
 
 Earlier versions had an `inhabited <ticks>` filter. The v0.2 API cannot read inhabited time and
@@ -143,19 +185,32 @@ keyword wins. Select it first with `world <name>` and run `trim` without a world
 
 Radii are limited to 30000000 blocks on either axis.
 
-The `world` pattern refuses to start when the border diameter is above 100000 blocks.
+The `world` pattern refuses to start when the border diameter is above `max_border_diameter`.
+
+## Update check
+
+About 10 seconds after load and then once a day the plugin asks the GitHub API for the latest
+release of `FEDIXCZ/chunkloader` (`GET https://api.github.com/repos/FEDIXCZ/chunkloader/releases/latest`,
+one request, nothing about the server is sent besides the `ChunkLoader/<version>` user agent).
+Drafts and pre-releases are ignored. When the release tag (`v0.3.1` or `0.3.1`) is newer than the
+running version, the console gets a line with the version and the download link, and so does every
+player with the permission `chunkloader:update` (default: operators), right away and whenever they
+join. `/chunkloader update` checks at once and also reports when the version is current or the
+check failed. `update_check: false` turns the daily check off. GitHub allows 60 unauthenticated
+requests per hour per server IP, the check uses one a day. The HTTP client uses `wasi:http@0.3.0`
+(WIT in `wit/`, copied from the `wasmtime-wasi-http` version Pumpkin 0.3.0 links).
 
 ## Persistence
 
 Running tasks (kind, world, center, radius, shape, pattern, csv name, only-existing flag, trim options, processed count) are
 written to `tasks.json` in the plugin data folder (`fs.read.data` and `fs.write.data` permissions; inside
 WASI the folder is the preopened guest path `data`, so the plugin uses `data/tasks.json`) on start, pause, cancel,
-completion, every 5 s while running and on unload. On load they come back paused (or running with `continue_on_restart`); `/chunkloader continue`
-resumes from the saved processed count by skipping that many chunks in the iterator.
-For `concentric` and `spiral`, this walks the skipped positions again: CPU cost grows with saved
-progress and can be noticeable. Row and region patterns skip whole rows or regions; `csv` positions
-its parsed list directly. Totals are recomputed. Restart does not regenerate the successful prefix,
-but it is not guaranteed to be cheap.
+completion, every `log_interval` seconds (default 5) while running and on unload. On load they come back paused (or running with `continue_on_restart`); `/chunkloader continue`
+resumes from the saved processed count. `concentric` and `spiral` also save the last processed chunk
+and jump straight to the ring that holds it, so only that one ring is walked again (saves from older
+versions without it walk every skipped position once). Row and region patterns skip whole rows or
+regions; `csv` positions its parsed list directly. Totals are recomputed. Restart does not regenerate
+the successful prefix.
 `tasks.json` and `config.json` are written to a `.tmp` file and renamed, so a crash cannot leave a half file. A csv
 task whose file is missing or unreadable at load stays saved and paused. The task saves a length and hash of the
 csv list and refuses to resume (the message says why) if the file changed.
@@ -203,7 +258,10 @@ Linux builds with Linux builds. The real-server regression tests are kept outsid
 - `src/iterator.rs` concentric and spiral iterators with resume skip
 - `src/progress.rs` percent, sliding-window rate, ETA text
 - `src/model.rs` selection, task description (generate or trim), save file format
-- `src/config.rs` config parsing, `src/limiter.rs` token bucket, `src/confirm.rs` pending actions,
-  `src/help.rs` help paging
+- `src/config.rs` config parsing, `src/limiter.rs` token bucket and lag throttle,
+  `src/confirm.rs` pending actions, `src/help.rs` help paging
+- `src/lang.rs` message templates and the Czech translations
 - `src/task.rs` scheduler, tested on the host through `src/task_test_support.rs`
-- `src/commands.rs`, `src/plugin.rs` wasm-only glue
+- `src/update.rs` release JSON parsing and version comparison
+- `src/commands.rs`, `src/plugin.rs`, `src/http.rs` (wasi:http GET),
+  `src/updater.rs` (scheduled check, join notice) wasm-only glue
