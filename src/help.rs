@@ -9,7 +9,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("pause [world]", "Pause tasks"),
     ("continue [world]", "Resume paused tasks"),
-    ("cancel [world]", "Cancel tasks (needs /chunkloader confirm)"),
+    (
+        "cancel [world]",
+        "Cancel tasks (needs /chunkloader confirm)",
+    ),
     ("confirm", "Confirm a pending cancel or trim"),
     ("progress", "Show all tasks"),
     ("world <world>", "Set the selection's world"),

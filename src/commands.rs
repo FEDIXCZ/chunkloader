@@ -378,7 +378,10 @@ impl CommandHandler for Handler {
                     page.max(1).unsigned_abs() as usize,
                     help::PER_PAGE,
                 );
-                say(&sender, format!("[ChunkLoader] Commands, page {page}/{pages}:"));
+                say(
+                    &sender,
+                    format!("[ChunkLoader] Commands, page {page}/{pages}:"),
+                );
                 for line in lines {
                     say(&sender, line);
                 }
@@ -411,7 +414,10 @@ impl CommandHandler for Handler {
                     s.center_x = x;
                     s.center_z = z;
                 });
-                say(&sender, format!("[ChunkLoader] Center changed to {x}, {z}."));
+                say(
+                    &sender,
+                    format!("[ChunkLoader] Center changed to {x}, {z}."),
+                );
             }
             Kind::Radius(two) => {
                 let rx = int_arg(&args, "radius")?;
@@ -469,7 +475,10 @@ impl CommandHandler for Handler {
                 let suffix = csv.map(|c| format!(" ({c}.csv)")).unwrap_or_default();
                 say(
                     &sender,
-                    format!("[ChunkLoader] Pattern changed to {}{suffix}.", pattern.name()),
+                    format!(
+                        "[ChunkLoader] Pattern changed to {}{suffix}.",
+                        pattern.name()
+                    ),
                 );
             }
             Kind::Spawn => {

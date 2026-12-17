@@ -370,9 +370,10 @@ fn csv_generation_failure_replays_original_list_and_preserves_held_reload_checks
 fn players_online_pause_starts_nothing_until_the_server_is_empty() {
     let _guard = setup();
     state().config.players_online = PlayersOnline::Pause;
-    state()
-        .tasks
-        .insert("world".into(), new_task(spec(), None, false, now(), None, 0));
+    state().tasks.insert(
+        "world".into(),
+        new_task(spec(), None, false, now(), None, 0),
+    );
     let server = server();
     server.0.0.lock().unwrap().players = 1;
     tick(&server);
@@ -389,9 +390,10 @@ fn players_online_slow_caps_the_task_rate() {
     let _guard = setup();
     state().config.players_online = PlayersOnline::Slow;
     state().config.players_online_rate_limit = 3;
-    state()
-        .tasks
-        .insert("world".into(), new_task(spec(), None, false, now(), None, 0));
+    state().tasks.insert(
+        "world".into(),
+        new_task(spec(), None, false, now(), None, 0),
+    );
     let server = server();
     server.0.0.lock().unwrap().players = 2;
     tick(&server);
