@@ -54,6 +54,11 @@ pub struct Host {
     pub messages: Vec<String>,
     pub players: u32,
     pub mspt: f64,
+    /// Loaded chunk count the world reports; `None` uses the size of `loaded`.
+    pub loaded_count: Option<u32>,
+    pub saves: u32,
+    /// Inhabited time (ticks) of generated chunks, 0 when missing.
+    pub inhabited: BTreeMap<(i32, i32), i64>,
 }
 
 #[derive(Clone, Default)]
@@ -72,7 +77,26 @@ impl World {
             return None;
         }
         h.generated.insert((x, z));
-        Some(Chunk)
+        // The fake host unloads right after the call, so the chunk does not stay in `loaded`.
+        Some(Chunk {
+            loaded: true,
+            inhabited: h.inhabited.get(&(x, z)).copied().unwrap_or(0),
+        })
+    }
+    pub fn get_chunk(&self, x: i32, z: i32) -> Option<Chunk> {
+        let h = self.0.lock().unwrap();
+        h.loaded.contains(&(x, z)).then(|| Chunk {
+            loaded: true,
+            inhabited: h.inhabited.get(&(x, z)).copied().unwrap_or(0),
+        })
+    }
+    pub fn get_loaded_chunk_count(&self) -> u32 {
+        let h = self.0.lock().unwrap();
+        h.loaded_count.unwrap_or(h.loaded.len() as u32)
+    }
+    pub async fn save(&self) -> Result<(), String> {
+        self.0.lock().unwrap().saves += 1;
+        Ok(())
     }
     pub async fn delete_chunk(&self, x: i32, z: i32) -> bool {
         let mut h = self.0.lock().unwrap();
@@ -83,7 +107,19 @@ impl World {
         h.generated.remove(&(x, z))
     }
 }
-pub struct Chunk;
+pub struct Chunk {
+    loaded: bool,
+    inhabited: i64,
+}
+impl Chunk {
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+    pub fn get_inhabited_time(&self) -> i64 {
+        assert!(self.loaded, "reading an unloaded chunk traps the plugin");
+        self.inhabited
+    }
+}
 
 pub struct Server(pub World);
 impl Server {

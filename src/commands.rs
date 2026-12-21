@@ -14,7 +14,10 @@ use crate::{
     help,
     iterator::{Pattern, parse_pattern_args},
     lang::{Lang, Msg},
-    model::{MAX_RADIUS_BLOCKS, Selection, TaskKind, TrimSpec, check_border, check_radius},
+    model::{
+        MAX_INHABITED_MINUTES, MAX_RADIUS_BLOCKS, Selection, TICKS_PER_MINUTE, TaskKind, TrimSpec,
+        check_border, check_radius,
+    },
     msg,
     shape::Shape,
     task::{self, Action, CONSOLE_KEY, Starter},
@@ -36,6 +39,8 @@ struct TrimArgs {
     /// Same meaning as `Kind::Start`.
     depth: u8,
     mode: Mode,
+    /// `inhabited <minutes>` follows.
+    inhabited: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -273,11 +278,16 @@ impl Handler {
                 let sel = task::selection(&key);
                 let mut spec = sel.to_spec(world.clone());
                 let outside = t.mode != Mode::Inside;
+                let minutes = if t.inhabited {
+                    Some(int_arg(args, "minutes")?.clamp(0, MAX_INHABITED_MINUTES))
+                } else {
+                    None
+                };
                 // Outside mode keeps a margin around non-rectangular shapes, see `keep_margin`.
                 let margin = TrimSpec::keep_margin(spec.shape);
                 let trim = TrimSpec {
                     outside,
-                    inhabited_max: None,
+                    inhabited_max: minutes.map(|m| i64::from(m) * TICKS_PER_MINUTE),
                     keep_shape: spec.shape,
                     keep_center_x: spec.center_x,
                     keep_center_z: spec.center_z,
@@ -313,6 +323,14 @@ impl Handler {
                         sel.center_x,
                         sel.center_z
                     )
+                };
+                let scope = match minutes {
+                    Some(m) => msg!(
+                        "{0}, only where players spent at most {1} minute(s) (accurate to about a minute; such chunks are loaded once to read the time, so this trim is slower)",
+                        scope,
+                        m
+                    ),
+                    None => scope,
                 };
                 spec.pattern = Pattern::Region;
                 spec.csv = None;
@@ -648,11 +666,37 @@ fn optional_world_command(name: &str, make: fn(bool) -> Kind) -> CommandNode {
         .then(word_node("world").execute(Handler(make(true))))
 }
 
-/// Adds `inside|outside` as optional endings after a trim argument.
+/// `inhabited <minutes>` ending a trim command.
+fn inhabited_tail(depth: u8, mode: Mode) -> CommandNode {
+    lit("inhabited").then(
+        int_node("minutes", Some(0)).execute(Handler(Kind::Trim(TrimArgs {
+            depth,
+            mode,
+            inhabited: true,
+        }))),
+    )
+}
+
+/// Adds `[inside|outside] [inhabited <minutes>]` as optional endings after a trim argument.
 fn with_trim_tails(node: CommandNode, depth: u8) -> CommandNode {
-    let handler = |mode| Handler(Kind::Trim(TrimArgs { depth, mode }));
-    node.then(lit("inside").execute(handler(Mode::Inside)))
-        .then(lit("outside").execute(handler(Mode::Outside)))
+    let handler = |mode| {
+        Handler(Kind::Trim(TrimArgs {
+            depth,
+            mode,
+            inhabited: false,
+        }))
+    };
+    node.then(
+        lit("inside")
+            .execute(handler(Mode::Inside))
+            .then(inhabited_tail(depth, Mode::Inside)),
+    )
+    .then(
+        lit("outside")
+            .execute(handler(Mode::Outside))
+            .then(inhabited_tail(depth, Mode::Outside)),
+    )
+    .then(inhabited_tail(depth, Mode::Default))
 }
 
 fn trim_command() -> CommandNode {
@@ -660,6 +704,7 @@ fn trim_command() -> CommandNode {
         Handler(Kind::Trim(TrimArgs {
             depth,
             mode: Mode::Default,
+            inhabited: false,
         }))
     };
     let radius_z = with_trim_tails(int_node("radiusZ", Some(1)).execute(at(6)), 6);

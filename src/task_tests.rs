@@ -12,6 +12,8 @@ fn setup() -> MutexGuard<'static, ()> {
     st.tasks.clear();
     st.config = Config::DEFAULT;
     st.pump = None;
+    st.last_written.clear();
+    st.last_tasks_save = 0.0;
     fs::clear();
     guard
 }
@@ -77,40 +79,93 @@ fn trim_retries_loaded_chunk_and_deletes_it_once_unloaded() {
     assert!(!has_task("world"));
 }
 
-fn legacy_file() -> TaskSpec {
+fn inhabited_trim(max: i64) -> TaskSpec {
     let mut s = spec();
     s.kind = TaskKind::Trim;
     s.pattern = Pattern::Region;
-    s.trim = Some(trim(Some(600)));
+    s.trim = Some(trim(Some(max)));
     s
 }
 
+/// Runs retry rounds until the task ends (or `rounds` ran), without waiting 10 s between them.
+fn run_rounds(server: &Server, rounds: usize) {
+    for _ in 0..rounds {
+        if !has_task("world") {
+            return;
+        }
+        if let Some(t) = state().tasks.get_mut("world") {
+            t.next_retry = 0.0;
+        }
+        tick(server);
+    }
+}
+
 #[test]
-fn saved_trim_with_inhabited_filter_never_deletes_and_can_be_cancelled() {
+fn inhabited_trim_keeps_visited_chunks_and_deletes_the_rest() {
     let _guard = setup();
-    write_saved(&[legacy_file()]);
-    assert!(read_saved()[0].trim.unwrap().has_legacy_filter());
-    state().config.continue_on_restart = true;
-    assert_eq!(load_saved(), 1);
     let server = server();
     {
         let mut host = server.0.0.lock().unwrap();
         host.generated.extend([(-1, 0), (0, 0), (1, 0)]);
+        host.inhabited.insert((0, 0), 5_000);
+        host.inhabited.insert((1, 0), 1_200);
     }
-    assert!(state().tasks["world"].paused);
+    state().tasks.insert(
+        "world".into(),
+        new_task(inhabited_trim(1_200), None, false, now(), None, 0),
+    );
     tick(&server);
-    let (n, refused) = resume(Some("world"), None);
-    assert_eq!(n, 0);
-    assert!(refused[0].contains("/chunkloader cancel"));
-    assert!(state().tasks["world"].paused);
-    tick(&server);
-    assert!(server.0.0.lock().unwrap().deletes.is_empty());
-    // Still saved, with the filter value intact.
-    assert_eq!(read_saved()[0].trim.unwrap().inhabited_max, Some(600));
-    assert!(start(legacy_file(), None, None).is_err());
-    assert_eq!(cancel(Some("world")), 1);
+    // The scan only reads: every generated chunk was loaded without generating, none deleted.
+    {
+        let host = server.0.0.lock().unwrap();
+        assert!(host.deletes.is_empty());
+        assert_eq!(host.loads.iter().filter(|l| !l.2).count(), 3);
+    }
+    run_rounds(&server, 5);
+    let mut deletes = server.0.0.lock().unwrap().deletes.clone();
+    deletes.sort_unstable();
+    assert_eq!(deletes, vec![(-1, 0), (1, 0)]);
+    assert!(server.0.0.lock().unwrap().generated.contains(&(0, 0)));
     assert!(!has_task("world"));
-    assert!(read_saved().is_empty());
+}
+
+#[test]
+fn inhabited_trim_reads_again_before_deleting() {
+    let _guard = setup();
+    let server = server();
+    server
+        .0
+        .0
+        .lock()
+        .unwrap()
+        .generated
+        .extend([(-1, 0), (1, 0)]);
+    state().tasks.insert(
+        "world".into(),
+        new_task(inhabited_trim(1_200), None, false, now(), None, 0),
+    );
+    tick(&server);
+    // A player visits (1, 0) after the scan: it is loaded and its time grows past the limit.
+    {
+        let mut host = server.0.0.lock().unwrap();
+        host.loaded.insert((1, 0));
+        host.inhabited.insert((1, 0), 9_999);
+    }
+    // (-1, 0) was read long ago: it is read again (loaded once more) before it may go.
+    state()
+        .tasks
+        .get_mut("world")
+        .unwrap()
+        .seen
+        .insert((-1, 0), -1_000.0);
+    let loads_before = server.0.0.lock().unwrap().loads.len();
+    run_rounds(&server, 1);
+    assert_eq!(server.0.0.lock().unwrap().loads.len(), loads_before + 1);
+    assert!(server.0.0.lock().unwrap().deletes.is_empty());
+    run_rounds(&server, 5);
+    assert_eq!(server.0.0.lock().unwrap().deletes, vec![(-1, 0)]);
+    assert!(server.0.0.lock().unwrap().generated.contains(&(1, 0)));
+    assert!(!has_task("world"));
 }
 
 #[test]
@@ -491,4 +546,69 @@ fn chat_progress_can_be_turned_off() {
     tick(&server);
     assert!(server.0.0.lock().unwrap().messages.is_empty());
     assert!(toggle_chat_progress());
+}
+
+#[test]
+fn memory_guard_waits_until_chunks_are_unloaded() {
+    let _guard = setup();
+    state().config.max_loaded_chunks = 1_000;
+    state().tasks.insert(
+        "world".into(),
+        new_task(spec(), None, false, now(), None, 0),
+    );
+    let server = server();
+    server.0.0.lock().unwrap().loaded_count = Some(1_001);
+    tick(&server);
+    assert!(server.0.0.lock().unwrap().loads.is_empty());
+    assert_eq!(state().tasks["world"].waiting, Some(Wait::Memory));
+    assert!(status_lines()[0].contains("waiting for loaded chunks to be unloaded"));
+    server.0.0.lock().unwrap().loaded_count = Some(1_000);
+    tick(&server);
+    assert!(!has_task("world"));
+    // Off when 0.
+    state().config.max_loaded_chunks = 0;
+    state().tasks.insert(
+        "world".into(),
+        new_task(spec(), None, false, now(), None, 0),
+    );
+    server.0.0.lock().unwrap().loaded_count = Some(u32::MAX);
+    tick(&server);
+    assert!(!has_task("world"));
+}
+
+#[test]
+fn world_is_saved_periodically_and_after_generation() {
+    let _guard = setup();
+    state().config.save_interval = 1;
+    let mut s = spec();
+    s.radius_x = 100;
+    state()
+        .tasks
+        .insert("world".into(), new_task(s, None, false, now(), None, 0));
+    let server = server();
+    // The first run only schedules the save.
+    tick(&server);
+    assert_eq!(server.0.0.lock().unwrap().saves, 0);
+    assert!(state().tasks["world"].next_save > now());
+    state().tasks.get_mut("world").unwrap().next_save = f64::MIN_POSITIVE;
+    tick(&server);
+    assert_eq!(server.0.0.lock().unwrap().saves, 1);
+    // Finishing a generate task saves once more.
+    state().config.batch_size = 256;
+    for _ in 0..20 {
+        if !has_task("world") {
+            break;
+        }
+        tick(&server);
+    }
+    assert!(!has_task("world"));
+    assert_eq!(server.0.0.lock().unwrap().saves, 2);
+    // save_interval 0 turns both off.
+    state().config.save_interval = 0;
+    state().tasks.insert(
+        "world".into(),
+        new_task(spec(), None, false, now(), None, 0),
+    );
+    tick(&server);
+    assert_eq!(server.0.0.lock().unwrap().saves, 2);
 }

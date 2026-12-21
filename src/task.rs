@@ -42,12 +42,19 @@ const RETRY_INTERVAL_SECS: f64 = 10.0;
 const MAX_RETRY_ROUNDS: u32 = 30;
 /// Seconds between lag throttle adjustments (and how long it holds back when the server lags).
 const THROTTLE_SECS: f64 = 1.0;
+/// Seconds between periodic `tasks.json` writes while tasks run. A restart repeats at most this
+/// much work, and finished chunks are skipped quickly then.
+const TASKS_SAVE_SECS: f64 = 10.0;
+/// Inhabited trim: an unloaded candidate is deleted only if its time was read this recently.
+/// Players can add at most this much time unnoticed, so it bounds the filter's error.
+const SEEN_SECS: f64 = 60.0;
 
 /// Why a running task starts no new chunks right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
     Players,
     Lag,
+    Memory,
 }
 
 impl Wait {
@@ -55,6 +62,7 @@ impl Wait {
         match self {
             Self::Players => msg!("waiting while players are online"),
             Self::Lag => msg!("waiting for the server to catch up"),
+            Self::Memory => msg!("waiting for loaded chunks to be unloaded"),
         }
     }
 }
@@ -103,6 +111,11 @@ pub struct Task {
     hold_until: f64,
     /// Why the task waits although it is running (players online, lag), for the status line.
     waiting: Option<Wait>,
+    /// Time of the next periodic world save, 0 until the first check sets it.
+    next_save: f64,
+    /// Inhabited trim: when each candidate's time was last read. Not saved, so after a restart
+    /// every candidate is read again before it can be deleted.
+    seen: BTreeMap<(i32, i32), f64>,
     cancel: Arc<AtomicBool>,
     started: f64,
     last_log: f64,
@@ -142,6 +155,10 @@ struct State {
     pump: Option<u32>,
     config: Config,
     pending: Pending<Action>,
+    /// When `tasks.json` was last written by the periodic save.
+    last_tasks_save: f64,
+    /// Text of the last written `tasks.json`, so an unchanged state is not written again.
+    last_written: String,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -150,6 +167,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     pump: None,
     config: Config::DEFAULT,
     pending: Pending::new(),
+    last_tasks_save: 0.0,
+    last_written: String::new(),
 });
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 /// Language of console replies and log lines (`language` in the config), kept outside the state
@@ -381,8 +400,23 @@ fn snapshot(st: &State) -> Vec<TaskSpec> {
         .collect()
 }
 
-fn save(st: &State) {
-    write_saved(&snapshot(st));
+/// Writes `tasks.json` unless it would not change.
+fn save(st: &mut State) {
+    let specs = snapshot(st);
+    if specs.is_empty() {
+        st.last_written.clear();
+        write_saved(&specs);
+        return;
+    }
+    let text = encode_tasks(&specs);
+    if text == st.last_written {
+        return;
+    }
+    if let Err(e) = write_atomic(SAVE_FILE, &text) {
+        tracing::warn!("[ChunkLoader] could not save tasks to {SAVE_FILE}: {e}");
+        return;
+    }
+    st.last_written = text;
 }
 
 /// Reads the csv list of a saved task and checks it against the fingerprint taken at start.
@@ -394,17 +428,6 @@ fn load_csv_checked(spec: &TaskSpec, name: &str) -> Result<Vec<(i32, i32)>, Msg>
         return Err(msg!("{0} changed since the task started", csv_path(name)));
     }
     Ok(list)
-}
-
-/// Shown for a saved trim that carries the removed inhabited filter. Such a task never runs.
-fn legacy_filter_msg() -> Msg {
-    msg!(
-        "This trim was saved with an inhabited filter, which this version no longer supports. Cancel it with /chunkloader cancel <world>."
-    )
-}
-
-fn is_legacy(spec: &TaskSpec) -> bool {
-    spec.trim.as_ref().is_some_and(TrimSpec::has_legacy_filter)
 }
 
 /// Reloads tasks saved by an earlier run. They start paused unless `continue_on_restart` is set.
@@ -420,14 +443,7 @@ pub fn load_saved() -> usize {
         if built.iter().any(|b| b.spec.world == spec.world) {
             continue;
         }
-        let task = if spec.trim.as_ref().is_some_and(TrimSpec::has_legacy_filter) {
-            log_warn(&msg!(
-                "[ChunkLoader] Task for {0} stays paused and saved: {1}",
-                &spec.world,
-                legacy_filter_msg()
-            ));
-            held_task(spec, legacy_filter_msg(), t, rate)
-        } else if spec.pattern == Pattern::Csv {
+        let task = if spec.pattern == Pattern::Csv {
             let loaded = match spec.csv.clone() {
                 Some(name) => load_csv_checked(&spec, &name),
                 None => Err(msg!("no csv file name saved")),
@@ -524,6 +540,8 @@ fn task_from(
         next_throttle_check: t,
         hold_until: t,
         waiting: None,
+        next_save: 0.0,
+        seen: BTreeMap::new(),
         cancel: Arc::new(AtomicBool::new(false)),
         started: t,
         last_log: t,
@@ -582,9 +600,6 @@ pub fn start(
     if has_task(&spec.world) {
         return Err(already_present(&spec.world));
     }
-    if spec.trim.as_ref().is_some_and(TrimSpec::has_legacy_filter) {
-        return Err(legacy_filter_msg());
-    }
     if let Some(list) = &csv {
         let (len, hash) = csv_fingerprint(list);
         spec.csv_len = Some(len);
@@ -600,7 +615,7 @@ pub fn start(
     }
     st.tasks.insert(task.spec.world.clone(), task);
     ensure_pump(&mut st);
-    save(&st);
+    save(&mut st);
     Ok(total)
 }
 
@@ -615,7 +630,7 @@ pub fn pause(world: Option<&str>) -> usize {
         }
     }
     stop_pump_if_idle(&mut st);
-    save(&st);
+    save(&mut st);
     n
 }
 
@@ -626,7 +641,7 @@ pub fn resume(world: Option<&str>, starter: Starter) -> (usize, Vec<Msg>) {
     let held: Vec<(String, TaskSpec)> = state()
         .tasks
         .iter()
-        .filter(|(n, t)| t.paused && t.held.is_some() && !is_legacy(&t.spec) && selected(world, n))
+        .filter(|(n, t)| t.paused && t.held.is_some() && selected(world, n))
         .map(|(n, t)| (n.clone(), t.spec.clone()))
         .collect();
     let mut reloaded: BTreeMap<String, Result<ChunkIterator, Msg>> = BTreeMap::new();
@@ -644,14 +659,6 @@ pub fn resume(world: Option<&str>, starter: Starter) -> (usize, Vec<Msg>) {
     let mut refused = Vec::new();
     for (name, task) in &mut st.tasks {
         if !(task.paused && selected(world, name)) {
-            continue;
-        }
-        if is_legacy(&task.spec) {
-            refused.push(msg!(
-                "[ChunkLoader] Task for {0} stays paused: {1}",
-                name,
-                legacy_filter_msg()
-            ));
             continue;
         }
         if task.held.is_some() {
@@ -706,7 +713,7 @@ pub fn cancel(world: Option<&str>) -> usize {
         }
     }
     stop_pump_if_idle(&mut st);
-    save(&st);
+    save(&mut st);
     names.len()
 }
 
@@ -719,7 +726,7 @@ pub fn shutdown() {
     if let Some(id) = st.pump.take() {
         scheduler::cancel_task(id);
     }
-    save(&st);
+    save(&mut st);
 }
 
 pub fn status_lines() -> Vec<Msg> {
@@ -831,12 +838,16 @@ enum Outcome {
     Skipped,
     /// Wanted but the chunk is loaded. Loaded chunks cannot be deleted, so it is tried again later.
     Retry,
+    /// Inhabited trim: the time was just read and is at most the limit. Tried again later, and
+    /// deleted then if it is unloaded and the read is still fresh.
+    Seen,
 }
 
 /// The work of one run: new scan chunks with their sequence numbers, or a retry batch.
 enum Work {
     Scan(Vec<(u64, (i32, i32))>),
-    Retry(Vec<(i32, i32)>),
+    /// Retry batch and, per chunk, whether its inhabited time was read within `SEEN_SECS`.
+    Retry(Vec<(i32, i32)>, Vec<bool>),
 }
 
 struct Claim {
@@ -862,12 +873,12 @@ fn world_missing(name: &str) {
         name
     ));
     stop_pump_if_idle(&mut st);
-    save(&st);
+    save(&mut st);
 }
 
-/// Applies the players-online rule and the lag throttle. Returns false when the task must not
-/// claim new chunks this tick.
-fn may_claim(task: &mut Task, cfg: &Config, players: u32, mspt: f64, t: f64) -> bool {
+/// Applies the players-online rule, the memory guard and the lag throttle. Returns false when the
+/// task must not claim new chunks this tick. `loaded` is the world's loaded chunk count.
+fn may_claim(task: &mut Task, cfg: &Config, players: u32, mspt: f64, loaded: u32, t: f64) -> bool {
     task.waiting = None;
     let rate = cfg.effective_rate(cfg.players_trigger(players));
     if task.bucket.rate() != rate {
@@ -876,6 +887,10 @@ fn may_claim(task: &mut Task, cfg: &Config, players: u32, mspt: f64, t: f64) -> 
     let players_on = cfg.players_trigger(players);
     if players_on && cfg.players_online == PlayersOnline::Pause {
         task.waiting = Some(Wait::Players);
+        return false;
+    }
+    if cfg.max_loaded_chunks != 0 && loaded > cfg.max_loaded_chunks {
+        task.waiting = Some(Wait::Memory);
         return false;
     }
     if !cfg.auto_throttle {
@@ -899,8 +914,9 @@ fn may_claim(task: &mut Task, cfg: &Config, players: u32, mspt: f64, t: f64) -> 
 }
 
 /// Claims new work for the task under the state lock. `None` when there is nothing to start.
-fn claim(server: &Server, name: &str) -> Option<Claim> {
+fn claim(server: &Server, world: &World, name: &str) -> Option<Claim> {
     let (players, mspt) = (server.get_player_count(), server.get_mspt());
+    let loaded = world.get_loaded_chunk_count();
     let mut st = state();
     let cfg = st.config.clone();
     let task = st.tasks.get_mut(name)?;
@@ -908,7 +924,7 @@ fn claim(server: &Server, name: &str) -> Option<Claim> {
         return None;
     }
     let t = now();
-    if !may_claim(task, &cfg, players, mspt, t) {
+    if !may_claim(task, &cfg, players, mspt, loaded, t) {
         return None;
     }
     let work = if task.retrying {
@@ -923,7 +939,11 @@ fn claim(server: &Server, name: &str) -> Option<Claim> {
         let batch = task.retry[task.retry_cursor..end].to_vec();
         task.bucket.take(batch.len());
         task.inflight = batch.len();
-        Work::Retry(batch)
+        let fresh = batch
+            .iter()
+            .map(|c| task.seen.get(c).is_some_and(|&s| t - s <= SEEN_SECS))
+            .collect();
+        Work::Retry(batch, fresh)
     } else {
         if task.failed {
             return None; // wait until the window drained, then pause
@@ -984,6 +1004,10 @@ fn record_scan(task: &mut Task, seq: u64, ok: bool, outcome: Outcome, t: f64) {
         Outcome::Deleted => task.deleted += 1,
         Outcome::Skipped => task.skipped += 1,
         Outcome::Retry => task.retry.push(chunk),
+        Outcome::Seen => {
+            task.retry.push(chunk);
+            task.seen.insert(chunk, t);
+        }
         Outcome::Untouched => {}
     }
     if !ok {
@@ -1034,12 +1058,18 @@ async fn run_scan(world: &World, name: &str, claim: &Claim, chunks: &[(u64, (i32
     }
 }
 
-async fn run_retry(world: &World, claim: &Claim, batch: &[(i32, i32)]) -> Vec<Outcome> {
+async fn run_retry(
+    world: &World,
+    claim: &Claim,
+    batch: &[(i32, i32)],
+    fresh: &[bool],
+) -> Vec<Outcome> {
     let spec = claim.trim.as_ref().map(|(spec, _)| spec);
     join_all(
         batch
             .iter()
-            .map(|&(x, z)| retry_chunk(world, &claim.cancel, spec, x, z)),
+            .zip(fresh)
+            .map(|(&(x, z), &fresh)| retry_chunk(world, &claim.cancel, spec, fresh, x, z)),
     )
     .await
 }
@@ -1049,8 +1079,11 @@ async fn step(server: &Server, name: &str) {
         world_missing(name);
         return;
     };
+    if save_due(name) {
+        save_world(&world, name).await;
+    }
     // Claim under the lock, then release it before awaiting anything.
-    let Some(claim) = claim(server, name) else {
+    let Some(claim) = claim(server, &world, name) else {
         return;
     };
     let retried = match &claim.work {
@@ -1058,10 +1091,10 @@ async fn step(server: &Server, name: &str) {
             run_scan(&world, name, &claim, chunks).await;
             None
         }
-        Work::Retry(batch) => Some(run_retry(&world, &claim, batch).await),
+        Work::Retry(batch, fresh) => Some(run_retry(&world, &claim, batch, fresh).await),
     };
 
-    let (finished_line, message, starter) = {
+    let (finished_line, message, starter, save_after) = {
         let mut st = state();
         let (silent, interval) = (st.config.silent, st.config.update_interval as f64);
         let chat = st.config.chat_progress;
@@ -1074,14 +1107,21 @@ async fn step(server: &Server, name: &str) {
         let is_trim = task.spec.kind == TaskKind::Trim;
         let mut finish = false;
         let mut notice = None;
-        if let (Some(outcomes), Work::Retry(batch)) = (retried, &claim.work) {
+        if let (Some(outcomes), Work::Retry(batch, _)) = (retried, &claim.work) {
             task.inflight = 0;
             for (o, &chunk) in outcomes.into_iter().zip(batch) {
                 match o {
                     Outcome::Deleted => task.deleted += 1,
                     Outcome::Skipped => task.skipped += 1,
                     Outcome::Retry => task.retry_next.push(chunk),
+                    Outcome::Seen => {
+                        task.retry_next.push(chunk);
+                        task.seen.insert(chunk, t);
+                    }
                     Outcome::Untouched => {}
+                }
+                if o != Outcome::Retry && o != Outcome::Seen {
+                    task.seen.remove(&chunk);
                 }
             }
             if let Some(&last) = batch.last() {
@@ -1157,14 +1197,15 @@ async fn step(server: &Server, name: &str) {
                 extra,
                 format_duration((t - task.started).max(0.0) as u64),
             );
+            let generated = task.spec.kind == TaskKind::Generate && st.config.save_interval != 0;
             st.tasks.remove(name);
             stop_pump_if_idle(&mut st);
-            save(&st);
-            (Some(line), None, starter)
+            save(&mut st);
+            (Some(line), None, starter, generated)
         } else if let Some(line) = notice {
             stop_pump_if_idle(&mut st);
-            save(&st);
-            (Some(line), None, starter)
+            save(&mut st);
+            (Some(line), None, starter, false)
         } else {
             let mut message = None;
             let mut log_now = false;
@@ -1176,21 +1217,60 @@ async fn step(server: &Server, name: &str) {
                 task.last_msg = t;
                 message = Some(progress_line(name, task));
             }
-            if log_now {
-                if !silent {
-                    log_info(&progress_line(name, task));
-                }
-                save(&st);
+            if log_now && !silent {
+                log_info(&progress_line(name, task));
             }
-            (None, message, starter)
+            if t - st.last_tasks_save >= TASKS_SAVE_SECS {
+                st.last_tasks_save = t;
+                save(&mut st);
+            }
+            (None, message, starter, false)
         }
     };
     if let Some(line) = finished_line {
         log_info(&line);
         tell(server, starter, &line);
     }
+    if save_after {
+        save_world(&world, name).await;
+    }
     if let Some(line) = message {
         tell(server, starter, &line);
+    }
+}
+
+/// Whether the periodic world save of a running task is due. Moves the next save time forward
+/// under the lock, so overlapping runs save once.
+fn save_due(name: &str) -> bool {
+    let mut st = state();
+    let minutes = st.config.save_interval;
+    let Some(task) = st.tasks.get_mut(name) else {
+        return false;
+    };
+    if minutes == 0 || task.paused {
+        return false;
+    }
+    let t = now();
+    let period = minutes as f64 * 60.0;
+    if task.next_save == 0.0 {
+        task.next_save = t + period;
+        return false;
+    }
+    if t < task.next_save {
+        return false;
+    }
+    task.next_save = t + period;
+    true
+}
+
+/// Writes the world's chunks to disk, so a crash loses at most `save_interval` minutes of work.
+async fn save_world(world: &World, name: &str) {
+    if let Err(e) = world.save().await {
+        log_warn(&msg!(
+            "[ChunkLoader] Could not save world {0}: {1}",
+            name,
+            e
+        ));
     }
 }
 
@@ -1236,7 +1316,34 @@ async fn delete_chunk(world: &World, cancel: &AtomicBool, x: i32, z: i32) -> Out
     }
 }
 
-/// Deletes a selected chunk. A trim saved with the removed inhabited filter never deletes.
+/// Inhabited time of the chunk if it is loaded right now. The handle and the read happen without
+/// an await in between: reading a chunk the host already unloaded is an error that stops the
+/// plugin, so `is-loaded` is checked first.
+fn loaded_inhabited(world: &World, x: i32, z: i32) -> Option<i64> {
+    let chunk = world.get_chunk(x, z)?;
+    chunk.is_loaded().then(|| chunk.get_inhabited_time())
+}
+
+/// Reads the inhabited time, loading the (generated) chunk without generating when needed.
+async fn read_inhabited(world: &World, x: i32, z: i32) -> Option<i64> {
+    if let Some(t) = loaded_inhabited(world, x, z) {
+        return Some(t);
+    }
+    let chunk = world.load_chunk(x, z, false).await?;
+    chunk.is_loaded().then(|| chunk.get_inhabited_time())
+}
+
+/// Sorts a chunk of an inhabited trim by its time: kept when players spent more than `max`
+/// ticks (or it cannot be read), else `Seen`, a candidate that is deleted once it is unloaded.
+async fn inhabited_outcome(world: &World, max: i64, x: i32, z: i32) -> Outcome {
+    match read_inhabited(world, x, z).await {
+        Some(t) if t <= max => Outcome::Seen,
+        _ => Outcome::Untouched,
+    }
+}
+
+/// Deletes a selected chunk. With an inhabited filter the chunk is only read here; it becomes a
+/// candidate that the retry rounds delete after checking it again.
 async fn trim_chunk(
     world: &World,
     cancel: &AtomicBool,
@@ -1248,11 +1355,11 @@ async fn trim_chunk(
     if cancel.load(Ordering::Relaxed) || !spec.selects(poly, x, z) {
         return Outcome::Untouched;
     }
-    if spec.has_legacy_filter() {
-        return Outcome::Untouched;
-    }
     if !world.is_chunk_generated(x, z).await {
         return Outcome::Untouched;
+    }
+    if let Some(max) = spec.inhabited_max {
+        return inhabited_outcome(world, max, x, z).await;
     }
     if world.is_chunk_loaded(x, z) {
         return Outcome::Retry;
@@ -1260,11 +1367,14 @@ async fn trim_chunk(
     delete_chunk(world, cancel, x, z).await
 }
 
-/// Retries a selected chunk. A trim saved with the removed inhabited filter never deletes.
+/// Retries a selected chunk. With an inhabited filter an unloaded chunk is deleted only when its
+/// time was read within the last `SEEN_SECS` (`fresh`); otherwise it is read again first, and a
+/// loaded one is read again each round, so a player visiting it in between keeps it.
 async fn retry_chunk(
     world: &World,
     cancel: &AtomicBool,
     spec: Option<&TrimSpec>,
+    fresh: bool,
     x: i32,
     z: i32,
 ) -> Outcome {
@@ -1275,13 +1385,21 @@ async fn retry_chunk(
     let Some(spec) = spec else {
         return Outcome::Untouched;
     };
-    if spec.has_legacy_filter() {
-        return Outcome::Retry;
-    }
     if !world.is_chunk_generated(x, z).await {
         return Outcome::Untouched;
     }
-    if world.is_chunk_loaded(x, z) {
+    if let Some(max) = spec.inhabited_max {
+        if world.is_chunk_loaded(x, z) {
+            return match loaded_inhabited(world, x, z) {
+                Some(t) if t > max => Outcome::Untouched,
+                Some(_) => Outcome::Seen,
+                None => Outcome::Retry,
+            };
+        }
+        if !fresh {
+            return inhabited_outcome(world, max, x, z).await;
+        }
+    } else if world.is_chunk_loaded(x, z) {
         return Outcome::Retry;
     }
     delete_chunk(world, cancel, x, z).await

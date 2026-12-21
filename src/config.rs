@@ -14,6 +14,9 @@ use crate::{
 };
 
 pub const MAX_BATCH: usize = 256;
+/// Lowest `max_loaded_chunks` besides 0: a few players alone keep hundreds of chunks loaded, so a
+/// smaller limit would stall every task.
+pub const MIN_LOADED_CHUNKS: u32 = 1_000;
 
 /// What running tasks do while players are online.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -58,6 +61,10 @@ pub struct Config {
     pub auto_throttle: bool,
     /// Milliseconds per tick above which the throttle backs off, 10..=1000.
     pub max_mspt: u32,
+    /// Chunks the world may hold in memory before tasks wait for unloads, 0 = no limit.
+    pub max_loaded_chunks: u32,
+    /// Minutes between world saves while a task runs, 0 = never (the server still saves).
+    pub save_interval: u64,
     pub players_online: PlayersOnline,
     /// Chunks per second per task while players are online in `slow` mode, at least 1.
     pub players_online_rate_limit: u32,
@@ -102,6 +109,14 @@ const COMMENTS: &[(&str, &str)] = &[
     (
         "max_mspt",
         "Tick time in ms above which auto_throttle slows down (10-1000). 50 ms = 20 TPS limit.",
+    ),
+    (
+        "max_loaded_chunks",
+        "Wait while the world holds more chunks in memory than this (protects RAM, min 1000). 0 = no limit.",
+    ),
+    (
+        "save_interval",
+        "Minutes between world saves while a task runs (less lost work after a crash). 0 = off.",
     ),
     (
         "players_online",
@@ -206,6 +221,8 @@ impl Config {
         rate_limit: 0,
         auto_throttle: true,
         max_mspt: 40,
+        max_loaded_chunks: 20_000,
+        save_interval: 5,
         players_online: PlayersOnline::Ignore,
         players_online_rate_limit: 10,
         language: Lang::En,
@@ -322,6 +339,9 @@ impl Config {
                 .and_then(Lang::from_code)
                 .unwrap_or(d.language),
             update_check: flag("update_check", d.update_check),
+            max_loaded_chunks: num("max_loaded_chunks")
+                .map_or(d.max_loaded_chunks, |v| v.max(0.0) as u32),
+            save_interval: num("save_interval").map_or(d.save_interval, |v| v.max(0.0) as u64),
             players_online_min: num("players_online_min")
                 .map_or(d.players_online_min, |v| v.max(0.0) as u32),
             log_interval: num("log_interval").map_or(d.log_interval, |v| v.max(1.0) as u64),
@@ -351,6 +371,9 @@ impl Config {
         self.log_interval = self.log_interval.max(1);
         self.default_radius = self.default_radius.clamp(1, MAX_RADIUS_BLOCKS);
         self.max_border_diameter = self.max_border_diameter.clamp(1_000, 60_000_000);
+        if self.max_loaded_chunks != 0 {
+            self.max_loaded_chunks = self.max_loaded_chunks.max(MIN_LOADED_CHUNKS);
+        }
         self
     }
 
@@ -452,6 +475,24 @@ mod tests {
         assert_eq!(c.effective_rate(true), 10);
         c.players_online = PlayersOnline::Pause;
         assert_eq!(c.effective_rate(true), 50);
+    }
+
+    #[test]
+    fn memory_and_save_keys() {
+        assert_eq!(
+            (
+                Config::DEFAULT.max_loaded_chunks,
+                Config::DEFAULT.save_interval
+            ),
+            (20_000, 5)
+        );
+        let (c, _) = Config::parse(r#"{"max_loaded_chunks":10,"save_interval":0}"#);
+        assert_eq!(
+            (c.max_loaded_chunks, c.save_interval),
+            (MIN_LOADED_CHUNKS, 0)
+        );
+        let (c, _) = Config::parse(r#"{"max_loaded_chunks":0,"save_interval":-3}"#);
+        assert_eq!((c.max_loaded_chunks, c.save_interval), (0, 0));
     }
 
     #[test]

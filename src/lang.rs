@@ -301,6 +301,18 @@ static CS: &[(&str, &str)] = &[
         "čeká, až server dožene zpoždění",
     ),
     (
+        "{0}, only where players spent at most {1} minute(s) (accurate to about a minute; such chunks are loaded once to read the time, so this trim is slower)",
+        "{0}, jen tam, kde hráči strávili nejvýš {1} min (přesnost asi minuta; tyto chunky se kvůli zjištění času jednou načtou, takže je tenhle trim pomalejší)",
+    ),
+    (
+        "waiting for loaded chunks to be unloaded",
+        "čeká, až se uvolní načtené chunky",
+    ),
+    (
+        "[ChunkLoader] Could not save world {0}: {1}",
+        "[ChunkLoader] Svět {0} se nepodařilo uložit: {1}",
+    ),
+    (
         "Nothing to confirm. A confirmation expires after 30 seconds.",
         "Není co potvrdit. Potvrzení vyprší po 30 sekundách.",
     ),
@@ -317,10 +329,6 @@ static CS: &[(&str, &str)] = &[
     (
         "{0} changed since the task started",
         "{0} se od spuštění úlohy změnil",
-    ),
-    (
-        "This trim was saved with an inhabited filter, which this version no longer supports. Cancel it with /chunkloader cancel <world>.",
-        "Tento ořez byl uložen s filtrem inhabited, který tato verze už nepodporuje. Zruš ho příkazem /chunkloader cancel <svět>.",
     ),
     (
         "[ChunkLoader] Task for {0} stays paused and saved: {1}",

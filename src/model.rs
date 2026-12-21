@@ -63,8 +63,8 @@ impl TaskKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrimSpec {
     pub outside: bool,
-    /// Read from files saved by an earlier version, never set on new tasks. A trim carrying it
-    /// refuses to run (see `has_legacy_filter`) so it can never become an unfiltered trim.
+    /// Keep chunks where players spent more than this many ticks (inhabited time). `None`
+    /// deletes every selected chunk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inhabited_max: Option<i64>,
     pub keep_shape: Shape,
@@ -105,14 +105,13 @@ impl TrimSpec {
     pub fn selects(&self, poly: Option<&Poly>, x: i32, z: i32) -> bool {
         !self.outside || !self.keep_region().contains_with(poly, x, z)
     }
-
-    /// Whether this trim was saved with the removed inhabited filter and must not run.
-    pub const fn has_legacy_filter(&self) -> bool {
-        self.inhabited_max.is_some()
-    }
 }
 
 pub const DEFAULT_RADIUS_BLOCKS: i32 = 500;
+/// Inhabited time is counted in ticks, 20 per second.
+pub const TICKS_PER_MINUTE: i64 = 1_200;
+/// Largest `trim ... inhabited <minutes>` value (about two years).
+pub const MAX_INHABITED_MINUTES: i32 = 1_000_000;
 
 /// Converts a block coordinate to the chunk that contains it.
 pub const fn block_to_chunk(block: i32) -> i32 {
@@ -377,7 +376,8 @@ pub fn encode_tasks(tasks: &[TaskSpec]) -> String {
         version: 1,
         tasks: tasks.to_vec(),
     };
-    serde_json::to_string_pretty(&file).unwrap_or_default()
+    // Compact: a trim's retry list can hold many thousands of coordinates.
+    serde_json::to_string(&file).unwrap_or_default()
 }
 
 pub fn decode_tasks(text: &str) -> Result<Vec<TaskSpec>, String> {
@@ -614,15 +614,13 @@ mod tests {
     }
 
     #[test]
-    fn old_trim_file_keeps_inhabited_max() {
+    fn trim_file_keeps_inhabited_max() {
         let old = r#"{"version":1,"tasks":[{"world":"w","center_x":0,"center_z":0,
             "radius":3,"shape":"square","pattern":"region","processed":0,"kind":"trim",
             "trim":{"outside":true,"inhabited_max":600,"keep_shape":"square",
             "keep_center_x":0,"keep_center_z":0,"keep_radius_x":2,"keep_radius_z":2}}]}"#;
         let t = decode_tasks(old).unwrap()[0].trim.unwrap();
         assert_eq!(t.inhabited_max, Some(600));
-        assert!(t.has_legacy_filter());
-        assert!(!trim(true, None).has_legacy_filter());
     }
 
     /// Panics if some chunk containing a selected block is outside the keep region.

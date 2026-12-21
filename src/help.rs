@@ -27,7 +27,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("spawn", "Center on the world spawn"),
     ("worldborder", "Select the world border"),
     (
-        "trim [world] [shape] [cx cz] [r] [rZ] [inside|outside]",
+        "trim [world] [shape] [cx cz] [r] [rZ] [inside|outside] [inhabited <min>]",
         "Delete generated chunks (needs /chunkloader confirm)",
     ),
     ("quiet <seconds>", "Seconds between progress messages"),
