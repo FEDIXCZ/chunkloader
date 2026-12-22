@@ -313,6 +313,14 @@ static CS: &[(&str, &str)] = &[
         "[ChunkLoader] Svět {0} se nepodařilo uložit: {1}",
     ),
     (
+        "[ChunkLoader] Saved world {0}.",
+        "[ChunkLoader] Svět {0} uložen.",
+    ),
+    (
+        "[ChunkLoader] {0} holds {1} loaded chunks (limit {2}), waiting until Pumpkin unloads some.",
+        "[ChunkLoader] {0} má v paměti {1} chunků (limit {2}), čekám, až Pumpkin nějaké uvolní.",
+    ),
+    (
         "Nothing to confirm. A confirmation expires after 30 seconds.",
         "Není co potvrdit. Potvrzení vyprší po 30 sekundách.",
     ),

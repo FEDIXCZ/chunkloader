@@ -88,14 +88,14 @@ the task starts no new chunks for a second. `progress` and the chat progress sho
 Pumpkin keeps every generated chunk in memory until its next unload pass. With
 `max_loaded_chunks` (default 20000, minimum 1000, 0 = off) a task starts no new chunks while the
 world holds more loaded chunks than that, and goes on once Pumpkin has unloaded enough. `progress`
-shows "waiting for loaded chunks to be unloaded" meanwhile. Players keep their view loaded too, so
+shows "waiting for loaded chunks to be unloaded" meanwhile and the log says so at most once a minute. Players keep their view loaded too, so
 on a busy server raise the limit rather than lower it.
 
 ### World saves
 
 With `save_interval` (default 5 minutes, 0 = off) a running task calls the world's save every that
 many minutes and once more when a generate task finishes, so a crash loses at most a few minutes
-of generated chunks.
+of generated chunks. Each save writes "Saved world <name>." to the log.
 
 ### Players online
 

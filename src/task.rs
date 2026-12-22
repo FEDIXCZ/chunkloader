@@ -48,6 +48,8 @@ const TASKS_SAVE_SECS: f64 = 10.0;
 /// Inhabited trim: an unloaded candidate is deleted only if its time was read this recently.
 /// Players can add at most this much time unnoticed, so it bounds the filter's error.
 const SEEN_SECS: f64 = 60.0;
+/// The memory guard logs that a task waits at most this often.
+const MEMORY_NOTE_SECS: f64 = 60.0;
 
 /// Why a running task starts no new chunks right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +115,8 @@ pub struct Task {
     waiting: Option<Wait>,
     /// Time of the next periodic world save, 0 until the first check sets it.
     next_save: f64,
+    /// When the memory guard last said in the log that the task waits.
+    memory_note: f64,
     /// Inhabited trim: when each candidate's time was last read. Not saved, so after a restart
     /// every candidate is read again before it can be deleted.
     seen: BTreeMap<(i32, i32), f64>,
@@ -541,6 +545,7 @@ fn task_from(
         hold_until: t,
         waiting: None,
         next_save: 0.0,
+        memory_note: f64::NEG_INFINITY,
         seen: BTreeMap::new(),
         cancel: Arc::new(AtomicBool::new(false)),
         started: t,
@@ -925,6 +930,15 @@ fn claim(server: &Server, world: &World, name: &str) -> Option<Claim> {
     }
     let t = now();
     if !may_claim(task, &cfg, players, mspt, loaded, t) {
+        if task.waiting == Some(Wait::Memory) && t - task.memory_note >= MEMORY_NOTE_SECS {
+            task.memory_note = t;
+            log_info(&msg!(
+                "[ChunkLoader] {0} holds {1} loaded chunks (limit {2}), waiting until Pumpkin unloads some.",
+                name,
+                loaded,
+                cfg.max_loaded_chunks
+            ));
+        }
         return None;
     }
     let work = if task.retrying {
@@ -1265,12 +1279,13 @@ fn save_due(name: &str) -> bool {
 
 /// Writes the world's chunks to disk, so a crash loses at most `save_interval` minutes of work.
 async fn save_world(world: &World, name: &str) {
-    if let Err(e) = world.save().await {
-        log_warn(&msg!(
+    match world.save().await {
+        Ok(()) => log_info(&msg!("[ChunkLoader] Saved world {0}.", name)),
+        Err(e) => log_warn(&msg!(
             "[ChunkLoader] Could not save world {0}: {1}",
             name,
             e
-        ));
+        )),
     }
 }
 
