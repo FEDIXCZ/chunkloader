@@ -6,7 +6,7 @@ server, written in Rust.
 It reimplements the behaviour of [Chunky](https://github.com/pop4959/Chunky) (GPL-3.0). It is fresh
 code, not a port of the Java source. Licensed GPL-3.0-or-later, see `LICENSE`.
 
-Status: plugin scheduler regressions pass (116 tests). The disposable-world server regression
+Status: plugin scheduler regressions pass (120 tests). The disposable-world server regression
 passes on an unmodified Pumpkin server. Player/operator permissions with a real client are not yet
 checked.
 
@@ -35,7 +35,7 @@ All under `/chunkloader`, permission `chunkloader:command` (default: operators, 
 | `cancel [world]` | Needs `/chunkloader confirm` within 30 s. Without a world it cancels every task. |
 | `confirm` | Runs your pending `cancel` or `trim`. Pending actions are per sender and expire after 30 s. |
 | `progress` | Print the state of every task (generate and trim). |
-| `trim [world] [shape] [centerX] [centerZ] [radius] [radiusZ] [inside\|outside]` | Delete generated chunks outside (default) or inside the selection. See Trim below. Needs `/chunkloader confirm`. |
+| `trim [world] [shape] [centerX] [centerZ] [radius] [radiusZ] [inside\|outside] [inhabited <minutes>]` | Delete generated chunks outside (default) or inside the selection, optionally only where players spent at most `<minutes>`. See Trim below. Needs `/chunkloader confirm`. |
 | `reload` | Reload `data/config.json`. |
 | `update` | Check GitHub for a newer release now. |
 | `quiet <seconds>` | Seconds between progress messages (minimum 1). Saved to the config. |
@@ -82,6 +82,20 @@ second. Above `max_mspt` (default 40) the window halves; below 80 % of it the wi
 eighth of `batch_size`. When the window is already 1 and the tick is more than 25 % over the limit,
 the task starts no new chunks for a second. `progress` and the chat progress show
 "waiting for the server to catch up" while that happens.
+
+### Memory guard
+
+Pumpkin keeps every generated chunk in memory until its next unload pass. With
+`max_loaded_chunks` (default 20000, minimum 1000, 0 = off) a task starts no new chunks while the
+world holds more loaded chunks than that, and goes on once Pumpkin has unloaded enough. `progress`
+shows "waiting for loaded chunks to be unloaded" meanwhile and the log says so at most once a minute. Players keep their view loaded too, so
+on a busy server raise the limit rather than lower it.
+
+### World saves
+
+With `save_interval` (default 5 minutes, 0 = off) a running task calls the world's save every that
+many minutes and once more when a generate task finishes, so a crash loses at most a few minutes
+of generated chunks. Each save writes "Saved world <name>." to the log.
 
 ### Players online
 
@@ -143,6 +157,8 @@ written in (unknown keys and your own comments are dropped).
 | `rate_limit` | `0` | Chunks per second per task, 0 = unlimited. |
 | `auto_throttle` | `true` | Shrink the chunks in flight while the server lags, see Lag throttle. |
 | `max_mspt` | `40` | Milliseconds per tick above which the throttle backs off, 10 to 1000. |
+| `max_loaded_chunks` | `20000` | Wait while the world holds more loaded chunks than this, at least 1000, 0 = off. See Memory guard. |
+| `save_interval` | `5` | Minutes between world saves while a task runs, 0 = off. See World saves. |
 | `players_online` | `"ignore"` | `ignore`, `pause` or `slow` while players are online, see Players online. |
 | `players_online_rate_limit` | `10` | Chunks per second per task in `slow` mode, at least 1. |
 | `update_check` | `true` | Ask GitHub once a day whether a newer release exists, see Update check. |
@@ -164,10 +180,22 @@ it scans a known area:
   above `max_border_diameter` (default 100000 blocks).
 - `inside`: scans only the selection and deletes every generated chunk in it.
 
-Earlier versions had an `inhabited <ticks>` filter. The v0.2 API cannot read inhabited time and
-delete in one step, so a chunk could pass the check and then exceed the limit before deletion. The
-filter was removed. A trim saved with that filter by an older version never runs: it stays paused
-and saved, and `cancel` removes it.
+`inhabited <minutes>` keeps every chunk where players spent more than that many minutes (Minecraft's
+inhabited time, counted while a player is near) and deletes only the others, for example
+`trim outside inhabited 5` removes chunks outside the selection that were only flown through. The
+API can read the time only from a loaded chunk and delete only an unloaded one, so:
+
+1. The scan loads each generated chunk once (without generating) and reads its time. Chunks over
+   the limit are kept, the rest become candidates. This makes the trim slower than a plain one, and
+   the memory guard applies.
+2. The retry rounds read a candidate again while it is loaded and delete it once Pumpkin unloaded
+   it, but only if its last read is at most 60 s old; an older read is repeated first. A player who
+   visits a candidate in between keeps it, because a loaded candidate is read every round.
+
+Players can add at most about a minute unnoticed, so the limit is accurate to about a minute. The
+read and the loaded check run without a pause between them, because reading a chunk the host has
+already unloaded would stop the plugin. A trim saved with an `inhabited` limit by an early version
+now runs with this filter.
 
 Loaded chunks are deferred. The Pumpkin API checks the loaded state when a deletion starts but does
 not block a load that begins later. Deferred chunks are retried every 10 s for up to 30 rounds. Every retry batch spends tokens from the
@@ -180,7 +208,7 @@ with Deleted and Skipped counts, is saved and resumes like other tasks. Deleted 
 restart from 0 after a restart. Only one task per world exists at a time. Keep players away from the
 area and back up the world first, a delete cannot be undone.
 
-A world named `inside` or `outside` cannot be passed to `trim` as the world argument, because the
+A world named `inside`, `outside` or `inhabited` cannot be passed to `trim` as the world argument, because the
 keyword wins. Select it first with `world <name>` and run `trim` without a world.
 
 Radii are limited to 30000000 blocks on either axis.
@@ -205,7 +233,7 @@ requests per hour per server IP, the check uses one a day. The HTTP client uses 
 Running tasks (kind, world, center, radius, shape, pattern, csv name, only-existing flag, trim options, processed count) are
 written to `tasks.json` in the plugin data folder (`fs.read.data` and `fs.write.data` permissions; inside
 WASI the folder is the preopened guest path `data`, so the plugin uses `data/tasks.json`) on start, pause, cancel,
-completion, every `log_interval` seconds (default 5) while running and on unload. On load they come back paused (or running with `continue_on_restart`); `/chunkloader continue`
+completion, every 10 seconds while running (only when something changed) and on unload. On load they come back paused (or running with `continue_on_restart`); `/chunkloader continue`
 resumes from the saved processed count. `concentric` and `spiral` also save the last processed chunk
 and jump straight to the ring that holds it, so only that one ring is walked again (saves from older
 versions without it walk every skipped position once). Row and region patterns skip whole rows or
